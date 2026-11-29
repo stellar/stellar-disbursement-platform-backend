@@ -1534,8 +1534,10 @@ func Test_DisbursementHandler_PostDisbursementInstructions(t *testing.T) {
 				{"phone", "walletAddress", "walletAddressMemo", "id", "amount"},
 				{registeredReceiver.PhoneNumber, registeredReceiverWallet.StellarAddress, "another-memo", "123456789", "100.5"},
 			},
-			expectedStatus:  http.StatusBadRequest,
-			expectedMessage: "receiver wallet memo mismatch",
+			expectedStatus: http.StatusBadRequest,
+			expectedMessage: fmt.Sprintf(
+				"receiver wallet memo mismatch: line 2 - wallet memo for %s differs from the registered wallet",
+				registeredReceiver.PhoneNumber),
 		},
 	}
 

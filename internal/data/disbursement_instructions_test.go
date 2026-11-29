@@ -180,6 +180,7 @@ func Test_DisbursementInstructionModel_ProcessAll(t *testing.T) {
 			DisbursementUpdate: mismatchUpdate,
 		})
 		assert.ErrorIs(t, err, ErrReceiverWalletAddressMismatch)
+		assert.EqualError(t, err, "registering supplied wallets: receiver wallet address mismatch: line 2 - wallet address for +380-12-345-671 differs from the registered wallet")
 	})
 
 	textMemoType := schema.MemoTypeText
@@ -238,6 +239,7 @@ func Test_DisbursementInstructionModel_ProcessAll(t *testing.T) {
 			err = upload(tc.reuploadMemo)
 			if tc.wantErr != nil {
 				assert.ErrorIs(t, err, tc.wantErr)
+				assert.EqualError(t, err, "registering supplied wallets: receiver wallet memo mismatch: line 2 - wallet memo for +380-12-345-671 differs from the registered wallet")
 				return
 			}
 			require.NoError(t, err)
