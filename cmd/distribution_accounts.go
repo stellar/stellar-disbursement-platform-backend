@@ -10,6 +10,7 @@ import (
 
 	cmdUtils "github.com/stellar/stellar-disbursement-platform-backend/cmd/utils"
 	"github.com/stellar/stellar-disbursement-platform-backend/db"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/bridge"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/crashtracker"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	di "github.com/stellar/stellar-disbursement-platform-backend/internal/dependencyinjection"
@@ -111,6 +112,7 @@ func (c *DistributionAccountCommand) RotateCommand(cmdService DistAccCmdServiceI
 	var txSubmitterOpts di.TxSubmitterEngineOptions
 	var tenantRoutingOpts cmdUtils.TenantRoutingOptions
 	var walletID string
+	var bridgeIntegrationOpts cmdUtils.BridgeIntegrationOptions
 	adminServeOpts := serveadmin.ServeOptions{}
 
 	configOpts := cmdUtils.TransactionSubmitterEngineConfigOptions(&txSubmitterOpts)
@@ -124,6 +126,7 @@ func (c *DistributionAccountCommand) RotateCommand(cmdService DistAccCmdServiceI
 			ConfigKey: &walletID,
 			Required:  false,
 		})
+	configOpts = append(configOpts, cmdUtils.BridgeIntegrationConfigOptions(&bridgeIntegrationOpts)...)
 
 	rotateCmd := &cobra.Command{
 		Use:   "rotate",
@@ -136,6 +139,9 @@ func (c *DistributionAccountCommand) RotateCommand(cmdService DistAccCmdServiceI
 			configOpts.Require()
 			if err := configOpts.SetValues(); err != nil {
 				log.Ctx(ctx).Fatalf("Error setting values of config options in %s: %v", cmd.Name(), err)
+			}
+			if err := bridgeIntegrationOpts.ValidateFlags(); err != nil {
+				log.Ctx(ctx).Fatalf("Error validating Bridge integration options: %v", err)
 			}
 
 			// Save Tenant to Context
@@ -197,6 +203,27 @@ func (c *DistributionAccountCommand) RotateCommand(cmdService DistAccCmdServiceI
 				log.Ctx(ctx).Fatalf("Error creating distribution wallet key service: %v", err)
 			}
 
+			// Rotating the default redirects the tenant's Bridge virtual account, so it needs the Bridge settings.
+			var bridgeOnRamp services.BridgeOnRamp
+			if bridgeIntegrationOpts.EnableBridgeIntegration {
+				networkType, ntErr := utils.GetNetworkTypeFromNetworkPassphrase(globalOptions.NetworkPassphrase)
+				if ntErr != nil {
+					log.Ctx(ctx).Fatalf("Error getting network type: %v", ntErr)
+				}
+				bridgeService, brErr := bridge.NewService(bridge.ServiceOptions{
+					BaseURL:                     bridgeIntegrationOpts.BridgeBaseURL,
+					APIKey:                      bridgeIntegrationOpts.BridgeAPIKey,
+					Models:                      models,
+					DistributionAccountResolver: c.DistAccResolver,
+					DistributionAccountService:  distAccService,
+					NetworkType:                 networkType,
+				})
+				if brErr != nil {
+					log.Ctx(ctx).Fatalf("Error creating Bridge service: %v", brErr)
+				}
+				bridgeOnRamp = bridgeService
+			}
+
 			distributionAccService := DistributionAccountService{
 				distAccService:             distAccService,
 				submitterEngine:            submitterEngine,
@@ -206,6 +233,7 @@ func (c *DistributionAccountCommand) RotateCommand(cmdService DistAccCmdServiceI
 				models:                     models,
 				walletKeyService:           walletKeyService,
 				walletID:                   walletID,
+				bridgeOnRamp:               bridgeOnRamp,
 			}
 			if err = cmdService.RotateDistributionAccount(ctx, distributionAccService); err != nil {
 				c.CrashTrackerClient.LogAndReportErrors(ctx, err, "Cmd distribution-account rotate crash")

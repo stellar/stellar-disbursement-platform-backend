@@ -422,6 +422,116 @@ func Test_Client_GetVirtualAccount(t *testing.T) {
 	})
 }
 
+func Test_Client_UpdateVirtualAccount(t *testing.T) {
+	ctx := context.Background()
+	validRequest := UpdateVirtualAccountRequest{
+		Destination: VirtualAccountDestination{
+			PaymentRail:    "stellar",
+			Currency:       "usdc",
+			Address:        "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN",
+			BlockchainMemo: "sdp-123",
+		},
+	}
+
+	t.Run("update virtual account missing customer id", func(t *testing.T) {
+		client, _ := newClientWithMocks(t)
+		va, err := client.UpdateVirtualAccount(ctx, "", "va-123", validRequest)
+		assert.EqualError(t, err, "customerID is required")
+		assert.Nil(t, va)
+	})
+
+	t.Run("update virtual account missing virtual account id", func(t *testing.T) {
+		client, _ := newClientWithMocks(t)
+		va, err := client.UpdateVirtualAccount(ctx, "customer-123", "", validRequest)
+		assert.EqualError(t, err, "virtualAccountID is required")
+		assert.Nil(t, va)
+	})
+
+	t.Run("update virtual account invalid request", func(t *testing.T) {
+		client, _ := newClientWithMocks(t)
+		request := validRequest
+		request.Destination.Address = ""
+		va, err := client.UpdateVirtualAccount(ctx, "customer-123", "va-123", request)
+		assert.EqualError(t, err, "validating update virtual account request: destination address is required")
+		assert.Nil(t, va)
+	})
+
+	t.Run("update virtual account error", func(t *testing.T) {
+		client, mocks := newClientWithMocks(t)
+		testError := errors.New("test error")
+		mocks.httpClientMock.
+			On("Do", mock.Anything).
+			Return(nil, testError).
+			Once()
+
+		va, err := client.UpdateVirtualAccount(ctx, "customer-123", "va-123", validRequest)
+		assert.EqualError(t, err, fmt.Errorf("making HTTP request: making HTTP request: %w", testError).Error())
+		assert.Nil(t, va)
+	})
+
+	t.Run("update virtual account api error", func(t *testing.T) {
+		errorResponse := `{
+			"code": "invalid_parameters",
+			"message": "Invalid destination address",
+			"type": "invalid_request_error"
+		}`
+		client, mocks := newClientWithMocks(t)
+		mocks.httpClientMock.
+			On("Do", mock.Anything).
+			Return(&http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(bytes.NewBufferString(errorResponse)),
+			}, nil).
+			Once()
+
+		va, err := client.UpdateVirtualAccount(ctx, "customer-123", "va-123", validRequest)
+		assert.EqualError(t, err, "making HTTP request: Bridge API error [invalid_parameters] = Invalid destination address")
+		assert.Nil(t, va)
+	})
+
+	t.Run("update virtual account successful", func(t *testing.T) {
+		successResponse := `{
+			"id": "va-123",
+			"status": "activated",
+			"customer_id": "customer-123",
+			"destination": {
+				"payment_rail": "stellar",
+				"currency": "usdc",
+				"address": "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN",
+				"blockchain_memo": "sdp-123"
+			}
+		}`
+		client, mocks := newClientWithMocks(t)
+		mocks.httpClientMock.
+			On("Do", mock.Anything).
+			Return(&http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBufferString(successResponse)),
+			}, nil).
+			Run(func(args mock.Arguments) {
+				req, ok := args.Get(0).(*http.Request)
+				assert.True(t, ok)
+
+				assert.Equal(t, "https://api.bridge.example.com/v0/customers/customer-123/virtual_accounts/va-123", req.URL.String())
+				assert.Equal(t, http.MethodPut, req.Method)
+				assert.Equal(t, "test-api-key", req.Header.Get("Api-Key"))
+				assert.Equal(t, "application/json", req.Header.Get("Content-Type"))
+				assert.Empty(t, req.Header.Get("Idempotency-Key"))
+
+				body, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"destination": {"payment_rail": "stellar", "currency": "usdc", "address": "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN", "blockchain_memo": "sdp-123"}}`, string(body))
+			}).
+			Once()
+
+		va, err := client.UpdateVirtualAccount(ctx, "customer-123", "va-123", validRequest)
+		require.NoError(t, err)
+		assert.Equal(t, "va-123", va.ID)
+		assert.Equal(t, "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN", va.Destination.Address)
+		assert.Equal(t, "sdp-123", va.Destination.BlockchainMemo)
+	})
+}
+
 func Test_Client_handleErrorResponse(t *testing.T) {
 	client := &Client{}
 
@@ -531,6 +641,31 @@ func Test_Client_makeRequest(t *testing.T) {
 			Once()
 
 		resp, err := client.makeRequest(ctx, http.MethodGet, "https://example.com/test", nil)
+		assert.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("put request headers", func(t *testing.T) {
+		client, mocks := newClientWithMocks(t)
+		ctx := context.Background()
+
+		mocks.httpClientMock.
+			On("Do", mock.Anything).
+			Return(&http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBufferString("{}")),
+			}, nil).
+			Run(func(args mock.Arguments) {
+				req, ok := args.Get(0).(*http.Request)
+				assert.True(t, ok)
+
+				assert.Equal(t, "test-api-key", req.Header.Get("Api-Key"))
+				assert.Equal(t, "application/json", req.Header.Get("Content-Type"))
+				assert.Empty(t, req.Header.Get("Idempotency-Key"))
+			}).
+			Once()
+
+		resp, err := client.makeRequest(ctx, http.MethodPut, "https://example.com/test", bytes.NewBufferString("{}"))
 		assert.NoError(t, err)
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})

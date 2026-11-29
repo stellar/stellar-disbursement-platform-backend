@@ -567,6 +567,7 @@ func Test_BridgeIntegrationHandler_Patch_optInToBridge(t *testing.T) {
 }
 
 func Test_BridgeIntegrationHandler_Patch_createVirtualAccount(t *testing.T) {
+	models := data.SetupModels(t)
 	testUser := &auth.User{
 		ID:        "user-123",
 		Email:     "user@example.com",
@@ -880,6 +881,7 @@ func Test_BridgeIntegrationHandler_Patch_createVirtualAccount(t *testing.T) {
 					BridgeService:               mBridgeService,
 					AuthManager:                 authManager,
 					DistributionAccountResolver: mDistAccountResolver,
+					Models:                      models,
 				}
 			}
 
@@ -913,6 +915,86 @@ func Test_BridgeIntegrationHandler_Patch_createVirtualAccount(t *testing.T) {
 
 			assert.Equal(t, tc.expectedStatus, resp.StatusCode)
 			assert.JSONEq(t, tc.expectedResponse, string(respBody))
+		})
+	}
+}
+
+func Test_BridgeIntegrationHandler_Patch_redirectVirtualAccount(t *testing.T) {
+	models := data.SetupModels(t)
+	ctx := context.Background()
+	data.CleanupBridgeIntegration(t, ctx, models.DBConnectionPool)
+	_, err := models.DBConnectionPool.ExecContext(ctx, `
+		INSERT INTO bridge_integration (
+			status, kyc_link_id, customer_id, opted_in_by, opted_in_at,
+			virtual_account_id, virtual_account_created_by, virtual_account_created_at
+		) VALUES (
+			'READY_FOR_DEPOSIT', 'kyc-link-123', 'customer-123', 'user-123', NOW(),
+			'va-123', 'user-123', NOW()
+		)`)
+	require.NoError(t, err)
+
+	testUser := &auth.User{ID: "user-123", Email: "user@example.com"}
+	testDistributionAccount := schema.TransactionAccount{
+		Address: "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN",
+		Type:    schema.DistributionAccountStellarDBVault,
+	}
+
+	testCases := []struct {
+		name             string
+		redirectErr      error
+		expectedStatus   int
+		expectedResponse string
+	}{
+		{
+			name:             "points the existing virtual account at the default distribution account",
+			expectedStatus:   http.StatusOK,
+			expectedResponse: `{"status": "READY_FOR_DEPOSIT"}`,
+		},
+		{
+			name:             "default distribution account has no USDC trustline",
+			redirectErr:      fmt.Errorf("validating USDC trustline: %w", bridge.ErrBridgeUSDCTrustlineRequired),
+			expectedStatus:   http.StatusBadRequest,
+			expectedResponse: `{"error": "Cannot point the virtual account at the distribution account: it needs a USDC trustline"}`,
+		},
+		{
+			name:             "redirect fails",
+			redirectErr:      errors.New("bridge down"),
+			expectedStatus:   http.StatusInternalServerError,
+			expectedResponse: `{"error": "Failed to point the virtual account at the distribution account"}`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mBridgeService := bridge.NewMockService(t)
+			mAuthenticator := &auth.AuthenticatorMock{}
+			mDistAccountResolver := sigMocks.NewMockDistributionAccountResolver(t)
+			mAuthenticator.On("GetUser", mock.Anything, testUser.ID).Return(testUser, nil).Once()
+			mDistAccountResolver.On("DistributionAccountFromContext", mock.Anything).Return(testDistributionAccount, nil).Once()
+			mBridgeService.On("RedirectVirtualAccount", mock.Anything, "customer-123", "va-123", testDistributionAccount).Return(tc.redirectErr).Once()
+			if tc.redirectErr == nil {
+				mBridgeService.On("GetBridgeIntegration", mock.Anything).
+					Return(&bridge.BridgeIntegrationInfo{Status: data.BridgeIntegrationStatusReadyForDeposit}, nil).
+					Once()
+			}
+
+			handler := BridgeIntegrationHandler{
+				BridgeService:               mBridgeService,
+				AuthManager:                 auth.NewAuthManager(auth.WithCustomAuthenticatorOption(mAuthenticator)),
+				DistributionAccountResolver: mDistAccountResolver,
+				Models:                      models,
+			}
+			body, err := json.Marshal(PatchRequest{Status: data.BridgeIntegrationStatusReadyForDeposit})
+			require.NoError(t, err)
+			reqCtx := sdpcontext.SetUserIDInContext(sdpcontext.SetTenantInContext(ctx, &schema.Tenant{ID: "test-tenant"}), testUser.ID)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPatch, "/bridge-integration", bytes.NewReader(body))
+			require.NoError(t, err)
+			rr := httptest.NewRecorder()
+
+			http.HandlerFunc(handler.Patch).ServeHTTP(rr, req)
+
+			assert.Equal(t, tc.expectedStatus, rr.Code)
+			assert.JSONEq(t, tc.expectedResponse, rr.Body.String())
 		})
 	}
 }

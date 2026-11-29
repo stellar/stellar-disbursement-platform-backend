@@ -27,7 +27,7 @@ func Test_DistributionWalletManagementService_memberships(t *testing.T) {
 	require.NoError(t, err)
 	walletKeyService, err := tssSvc.NewDistributionWalletKeyService(dbConnectionPool, keypair.MustRandom().Seed())
 	require.NoError(t, err)
-	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5)
+	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5, nil)
 	require.NoError(t, err)
 
 	defaultWallet := data.EnsureDefaultDistributionWalletFixture(t, ctx, dbConnectionPool)

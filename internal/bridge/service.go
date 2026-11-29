@@ -16,6 +16,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/assets"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine/signing"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/utils"
+	"github.com/stellar/stellar-disbursement-platform-backend/pkg/schema"
 	"github.com/stellar/stellar-disbursement-platform-backend/stellar-multitenant/pkg/tenant"
 )
 
@@ -40,6 +41,7 @@ type BridgeIntegrationInfo struct {
 	OptedInAt               *time.Time                   `json:"opted_in_at,omitempty"`
 	VirtualAccountCreatedBy *string                      `json:"virtual_account_created_by,omitempty"`
 	VirtualAccountCreatedAt *time.Time                   `json:"virtual_account_created_at,omitempty"`
+	DestinationMismatch     bool                         `json:"destination_mismatch,omitempty"`
 }
 
 // ServiceInterface defines the interface for Bridge integration business operations.
@@ -50,6 +52,7 @@ type ServiceInterface interface {
 	GetBridgeIntegration(ctx context.Context) (*BridgeIntegrationInfo, error)
 	CreateVirtualAccount(ctx context.Context, userID, distributionAccountAddress string) (*BridgeIntegrationInfo, error)
 	OptInForExistingCustomer(ctx context.Context, customerID, userID string) (*BridgeIntegrationInfo, error)
+	RedirectVirtualAccount(ctx context.Context, customerID, virtualAccountID string, to schema.TransactionAccount) error
 }
 
 var _ ServiceInterface = (*Service)(nil)
@@ -123,6 +126,7 @@ var (
 	ErrBridgeInvalidCustomerID           = errors.New("provided Bridge customer ID is not valid")
 	ErrBridgeCustomerNotActive           = errors.New("provided Bridge customer is not active")
 	ErrBridgeCustomerAlreadyBound        = errors.New("provided Bridge customer is already linked to another organization")
+	ErrBridgeVirtualAccountNotRedirected = errors.New("virtual account was not redirected to the requested account")
 )
 
 type OptInOptions struct {
@@ -262,6 +266,12 @@ func (s *Service) GetBridgeIntegration(ctx context.Context) (*BridgeIntegrationI
 			return nil, fmt.Errorf("getting virtual account via Bridge API: %w", vaErr)
 		}
 		result.VirtualAccountDetails = vaResponse
+
+		defaultAccount, accErr := s.distributionAccountResolver.DistributionAccountFromContext(ctx)
+		if accErr != nil {
+			return nil, fmt.Errorf("getting distribution account from context: %w", accErr)
+		}
+		result.DestinationMismatch = defaultAccount.IsStellar() && vaResponse.Destination.Address != defaultAccount.Address
 	}
 
 	return result, nil
@@ -369,6 +379,44 @@ func (s *Service) CreateVirtualAccount(ctx context.Context, userID, distribution
 	return result, nil
 }
 
+// RedirectVirtualAccount points the virtual account at `to`, and does nothing when it already pays `to`.
+func (s *Service) RedirectVirtualAccount(ctx context.Context, customerID, virtualAccountID string, to schema.TransactionAccount) error {
+	if !to.IsStellar() || to.Address == "" {
+		return fmt.Errorf("virtual account can only be redirected to a Stellar account, got type %q", to.Type)
+	}
+
+	virtualAccount, err := s.client.GetVirtualAccount(ctx, customerID, virtualAccountID)
+	if err != nil {
+		return fmt.Errorf("getting virtual account via Bridge API: %w", err)
+	}
+	current := virtualAccount.Destination.Address
+	if current == to.Address {
+		return nil
+	}
+
+	if err = s.validateAccountUSDCTrustline(ctx, to); err != nil {
+		return fmt.Errorf("validating USDC trustline of %s: %w", to.Address, err)
+	}
+
+	updated, err := s.client.UpdateVirtualAccount(ctx, customerID, virtualAccountID, UpdateVirtualAccountRequest{
+		Destination: VirtualAccountDestination{
+			PaymentRail:    destinationRailStellar,
+			Currency:       destinationCurrencyUSDC,
+			Address:        to.Address,
+			BlockchainMemo: virtualAccount.Destination.BlockchainMemo,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("updating virtual account via Bridge API: %w", err)
+	}
+	if updated.Destination.Address != to.Address {
+		return fmt.Errorf("%w: Bridge reports %s", ErrBridgeVirtualAccountNotRedirected, updated.Destination.Address)
+	}
+
+	log.Ctx(ctx).Infof("Bridge virtual account %s now pays %s instead of %s", virtualAccountID, to.Address, current)
+	return nil
+}
+
 // recordRejectedStatus updates the Bridge integration status to ERROR and returns an error with rejection reasons.
 func (s *Service) recordRejectedStatus(ctx context.Context, rejectionReasons []string) error {
 	errorMsg := fmt.Sprintf("KYC verification rejected: %v", rejectionReasons)
@@ -389,6 +437,11 @@ func (s *Service) validateUSDCTrustline(ctx context.Context) error {
 		return fmt.Errorf("getting distribution account from context: %w", err)
 	}
 
+	return s.validateAccountUSDCTrustline(ctx, distributionAccount)
+}
+
+// validateAccountUSDCTrustline checks if the given account has a USDC trustline.
+func (s *Service) validateAccountUSDCTrustline(ctx context.Context, account schema.TransactionAccount) error {
 	// Get the appropriate USDC asset based on network type
 	var usdcAsset data.Asset
 	if s.networkType.IsPubnet() {
@@ -398,7 +451,7 @@ func (s *Service) validateUSDCTrustline(ctx context.Context) error {
 	}
 
 	// Check if the distribution account has USDC balance (which implies trustline exists)
-	if _, err = s.distributionAccountService.GetBalance(ctx, &distributionAccount, usdcAsset); err != nil {
+	if _, err := s.distributionAccountService.GetBalance(ctx, &account, usdcAsset); err != nil {
 		return fmt.Errorf("%w: %w", ErrBridgeUSDCTrustlineRequired, err)
 	}
 

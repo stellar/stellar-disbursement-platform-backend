@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/services"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/assets"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine"
@@ -203,6 +205,96 @@ func Test_DistAccCmdService_RotateDistributionAccount(t *testing.T) {
 				assert.Equal(t, newAccount.Address, *defaultWallet.Address)
 			}
 
+			horizonClientMock.AssertExpectations(t)
+		})
+	}
+}
+
+func Test_DistributionAccountService_rotateDefaultAccount_bridge(t *testing.T) {
+	ctx := context.Background()
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
+	require.NoError(t, err)
+	defer dbConnectionPool.Close()
+	models, err := data.NewModels(dbConnectionPool)
+	require.NoError(t, err)
+
+	oldAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	newAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	hostAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+
+	testCases := []struct {
+		name          string
+		noBridge      bool
+		redirectErr   error
+		expectedError string
+	}{
+		{name: "redirects the virtual account to the new account"},
+		{
+			name:          "warns when Bridge isn't configured for the command",
+			noBridge:      true,
+			expectedError: "rotation completed, but the Bridge on-ramp was not redirected because Bridge isn't configured for this command",
+		},
+		{
+			name:          "warns when the redirect fails",
+			redirectErr:   errors.New("bridge down"),
+			expectedError: "rotation completed, but the Bridge on-ramp could not be redirected to the new account (see the log)",
+		},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			data.CleanupBridgeIntegration(t, ctx, dbConnectionPool)
+			_, err := dbConnectionPool.ExecContext(ctx, `
+				INSERT INTO bridge_integration (
+					status, kyc_link_id, customer_id, opted_in_by, opted_in_at,
+					virtual_account_id, virtual_account_created_by, virtual_account_created_at
+				) VALUES (
+					'READY_FOR_DEPOSIT', 'kyc-link-123', 'customer-123', 'user-123', NOW(),
+					'va-123', 'user-123', NOW()
+				)`)
+			require.NoError(t, err)
+
+			distAccServiceMock := mocks.NewMockDistributionAccountService(t)
+			ledgerTrackerMock := preconditionsMocks.NewMockLedgerNumberTracker(t)
+			horizonClientMock := &horizonclient.MockClient{}
+			signatureServiceMock, signerRouterMock, distAccResolverMock := signing.NewMockSignatureService(t)
+			ledgerTrackerMock.On("GetLedgerBounds").Return(&txnbuild.LedgerBounds{MinLedger: 100, MaxLedger: 200}, nil).Maybe()
+			distAccResolverMock.On("HostDistributionAccount").Return(hostAccount).Maybe()
+			distAccResolverMock.On("DistributionAccountFromContext", mock.Anything).Return(oldAccount, nil).Once()
+			setupAccountCreationMocks(distAccServiceMock, horizonClientMock, signerRouterMock, oldAccount, newAccount)
+			signerRouterMock.On("Delete", mock.Anything, oldAccount).Return(nil).Once()
+
+			var bridgeOnRamp services.BridgeOnRamp
+			if !tc.noBridge {
+				bridgeOnRampMock := mocks.NewMockBridgeOnRamp(t)
+				bridgeOnRampMock.On("RedirectVirtualAccount", mock.Anything, "customer-123", "va-123", newAccount).Return(tc.redirectErr).Once()
+				bridgeOnRamp = bridgeOnRampMock
+			}
+
+			testTenant := tenant.CreateTenantFixture(t, ctx, dbConnectionPool, fmt.Sprintf("bridge-tenant-%d", i), oldAccount.Address)
+			service := DistributionAccountService{
+				distAccService: distAccServiceMock,
+				submitterEngine: engine.SubmitterEngine{
+					HorizonClient:       horizonClientMock,
+					LedgerNumberTracker: ledgerTrackerMock,
+					SignatureService:    signatureServiceMock,
+					MaxBaseFee:          150,
+				},
+				tenantManager:              tenant.NewManager(tenant.WithDatabase(dbConnectionPool)),
+				maxBaseFee:                 100,
+				nativeAssetBootstrapAmount: 5,
+				models:                     models,
+				bridgeOnRamp:               bridgeOnRamp,
+			}
+
+			rotateErr := (&DistAccCmdService{}).RotateDistributionAccount(sdpcontext.SetTenantInContext(ctx, testTenant), service)
+			if tc.expectedError == "" {
+				require.NoError(t, rotateErr)
+			} else {
+				require.ErrorContains(t, rotateErr, tc.expectedError)
+			}
 			horizonClientMock.AssertExpectations(t)
 		})
 	}
