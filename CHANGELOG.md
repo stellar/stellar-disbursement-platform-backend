@@ -31,11 +31,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Make unbuildable and unstorable TSS transaction failures terminal. [#1275](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1275)
 - Reject UTF-16/32 encoding and repeated columns in disbursement CSVs. [#1278](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1278)
 - Disable keep-alive for webhook deliveries. [#1280](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1280)
+- Reject a changed wallet memo when uploading disbursement instructions. [#1281](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1281)
 
 ### Security and Dependencies
 
 - Fence TSS job writes with the job's lock. [#1258](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1258)
 - Bind the SEP-24 interactive deposit token to the authenticated SEP-10/SEP-45 subject. [#1259](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1259)
+- Ignore RUSTSEC-2026-0620 in contracts cargo audit. [#1283](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1283)
 
 ## [7.1.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.1.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.0.0...7.1.0))
 
