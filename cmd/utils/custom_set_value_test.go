@@ -354,7 +354,7 @@ func Test_SetConfigOptionStellarPublicKey(t *testing.T) {
 		{
 			name:            "returns an error if the public key is invalid",
 			args:            []string{"--sep10-signing-public-key", "invalid_public_key"},
-			wantErrContains: "error validating public key in sep10-signing-public-key: invalid key: base32 decode failed: illegal base32 data at input byte 18",
+			wantErrContains: "error validating public key in sep10-signing-public-key: invalid key: base32 decode failed: illegal base32 data at input byte 0",
 		},
 		{
 			name:            "returns an error if the public key is invalid (private key instead)",

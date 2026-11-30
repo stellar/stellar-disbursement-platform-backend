@@ -2064,7 +2064,7 @@ func Test_WalletDeepLink_GetSignedRegistrationLink(t *testing.T) {
 
 		actual, err := wdl.GetSignedRegistrationLink("invalid-secret-key")
 		require.Empty(t, actual)
-		require.EqualError(t, err, "error signing registration link: error parsing stellar private key: base32 decode failed: illegal base32 data at input byte 18")
+		require.EqualError(t, err, "error signing registration link: error parsing stellar private key: base32 decode failed: illegal base32 data at input byte 0")
 	})
 
 	t.Run("Successful for non-native assets 🎉", func(t *testing.T) {
