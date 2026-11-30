@@ -331,10 +331,10 @@ func (h BridgeIntegrationHandler) redirectVirtualAccount(ctx context.Context, in
 	err = h.BridgeService.RedirectVirtualAccount(ctx, *integration.CustomerID, *integration.VirtualAccountID, distributionAccount)
 	if err != nil {
 		if errors.Is(err, bridge.ErrBridgeUSDCTrustlineRequired) {
-			httperror.BadRequest("Cannot point the virtual account at the distribution account: it needs a USDC trustline", err, nil).Render(w)
+			httperror.BadRequest("Cannot link the virtual account to the default distribution account: it needs a USDC trustline", err, nil).Render(w)
 			return
 		}
-		httperror.InternalError(ctx, "Failed to point the virtual account at the distribution account", err, nil).Render(w)
+		httperror.InternalError(ctx, "Failed to link the virtual account to the default distribution account. Please try again.", err, nil).Render(w)
 		return
 	}
 

@@ -954,13 +954,13 @@ func Test_BridgeIntegrationHandler_Patch_redirectVirtualAccount(t *testing.T) {
 			name:             "default distribution account has no USDC trustline",
 			redirectErr:      fmt.Errorf("validating USDC trustline: %w", bridge.ErrBridgeUSDCTrustlineRequired),
 			expectedStatus:   http.StatusBadRequest,
-			expectedResponse: `{"error": "Cannot point the virtual account at the distribution account: it needs a USDC trustline"}`,
+			expectedResponse: `{"error": "Cannot link the virtual account to the default distribution account: it needs a USDC trustline"}`,
 		},
 		{
 			name:             "redirect fails",
 			redirectErr:      errors.New("bridge down"),
 			expectedStatus:   http.StatusInternalServerError,
-			expectedResponse: `{"error": "Failed to point the virtual account at the distribution account"}`,
+			expectedResponse: `{"error": "Failed to link the virtual account to the default distribution account. Please try again."}`,
 		},
 	}
 
