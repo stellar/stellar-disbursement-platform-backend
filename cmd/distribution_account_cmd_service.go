@@ -157,17 +157,14 @@ func (s *DistributionAccountService) rotateDefaultAccount(ctx context.Context, o
 		return fmt.Errorf("syncing default distribution wallet: %w", err)
 	}
 
-	// 4. Delete the old account
+	// 4. Delete the old account.
+	var deleteErr error
 	if err = s.submitterEngine.Delete(ctx, oldAccount); err != nil {
-		return fmt.Errorf("deleting old account: %w", err)
+		deleteErr = fmt.Errorf("deleting old account: %w", err)
 	}
 
 	// 5. Point the Bridge virtual account at the new account.
-	if err = s.redirectBridgeOnRamp(ctx, *newAccount); err != nil {
-		return err
-	}
-
-	return nil
+	return errors.Join(deleteErr, s.redirectBridgeOnRamp(ctx, *newAccount))
 }
 
 // syncDefaultWalletRow makes the tenant schema's default distribution wallet row mirror the

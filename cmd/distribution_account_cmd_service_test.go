@@ -227,10 +227,16 @@ func Test_DistributionAccountService_rotateDefaultAccount_bridge(t *testing.T) {
 	testCases := []struct {
 		name          string
 		noBridge      bool
+		deleteErr     error
 		redirectErr   error
 		expectedError string
 	}{
 		{name: "redirects the virtual account to the new account"},
+		{
+			name:          "redirects the virtual account even when deleting the old key fails",
+			deleteErr:     errors.New("record not found"),
+			expectedError: "deleting old account: record not found",
+		},
 		{
 			name:          "warns when Bridge isn't configured for the command",
 			noBridge:      true,
@@ -264,7 +270,7 @@ func Test_DistributionAccountService_rotateDefaultAccount_bridge(t *testing.T) {
 			distAccResolverMock.On("HostDistributionAccount").Return(hostAccount).Maybe()
 			distAccResolverMock.On("DistributionAccountFromContext", mock.Anything).Return(oldAccount, nil).Once()
 			setupAccountCreationMocks(distAccServiceMock, horizonClientMock, signerRouterMock, oldAccount, newAccount)
-			signerRouterMock.On("Delete", mock.Anything, oldAccount).Return(nil).Once()
+			signerRouterMock.On("Delete", mock.Anything, oldAccount).Return(tc.deleteErr).Once()
 
 			var bridgeOnRamp services.BridgeOnRamp
 			if !tc.noBridge {
@@ -812,8 +818,8 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 			Once()
 		setupWalletMergeMocks(t, distAccServiceMock, horizonClientMock, signerRouterMock, tenantAccount, new(string))
 
-		// The key delete is the LAST step: asserting the row is already synced when it fails is
-		// what pins the ordering requirement.
+		// The key delete comes after the row sync: asserting the row is already synced when it fails
+		// is what pins the ordering requirement.
 		signerRouterMock.On("Delete", mock.Anything, tenantAccount).
 			Return(fmt.Errorf("vault unavailable")).
 			Once()
