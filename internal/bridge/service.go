@@ -452,7 +452,10 @@ func (s *Service) validateAccountUSDCTrustline(ctx context.Context, account sche
 
 	// Check if the distribution account has USDC balance (which implies trustline exists)
 	if _, err := s.distributionAccountService.GetBalance(ctx, &account, usdcAsset); err != nil {
-		return fmt.Errorf("%w: %w", ErrBridgeUSDCTrustlineRequired, err)
+		if errors.Is(err, services.ErrNoBalanceForAsset) {
+			return fmt.Errorf("%w: %w", ErrBridgeUSDCTrustlineRequired, err)
+		}
+		return fmt.Errorf("getting the USDC balance: %w", err)
 	}
 
 	return nil

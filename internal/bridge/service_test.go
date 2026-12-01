@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/services"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/assets"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 	sigMocks "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine/signing/mocks"
@@ -270,7 +272,7 @@ func Test_Service_OptInToBridge(t *testing.T) {
 		mockDistAccountService := mocks.NewMockDistributionAccountService(t)
 		mockDistAccountService.
 			On("GetBalance", mock.Anything, mock.Anything, assets.USDCAssetTestnet).
-			Return(decimal.Zero, errors.New("no trustline found")).
+			Return(decimal.Zero, fmt.Errorf("%w: no trustline found", services.ErrNoBalanceForAsset)).
 			Once()
 		svc.distributionAccountService = mockDistAccountService
 
@@ -829,7 +831,7 @@ func Test_Service_RedirectVirtualAccount(t *testing.T) {
 			to:   newAccount,
 			prepareMocks: func(mClient *MockClient, mDistAccountService *mocks.MockDistributionAccountService) {
 				mClient.On("GetVirtualAccount", ctx, "customer-123", "va-123").Return(liveVA, nil).Once()
-				mDistAccountService.On("GetBalance", ctx, &newAccount, assets.USDCAssetTestnet).Return(decimal.Zero, errors.New("trustline not found")).Once()
+				mDistAccountService.On("GetBalance", ctx, &newAccount, assets.USDCAssetTestnet).Return(decimal.Zero, fmt.Errorf("%w: trustline not found", services.ErrNoBalanceForAsset)).Once()
 			},
 			wantErrIs: ErrBridgeUSDCTrustlineRequired,
 		},
@@ -916,7 +918,7 @@ func Test_Service_validateUSDCTrustline(t *testing.T) {
 
 		mockDistAccountService.
 			On("GetBalance", ctx, &testDistAccount, assets.USDCAssetTestnet).
-			Return(decimal.Zero, errors.New("trustline not found")).
+			Return(decimal.Zero, fmt.Errorf("%w: trustline not found", services.ErrNoBalanceForAsset)).
 			Once()
 
 		svc := &Service{
@@ -944,7 +946,7 @@ func Test_Service_validateUSDCTrustline(t *testing.T) {
 
 		mockDistAccountService.
 			On("GetBalance", ctx, &testDistAccount, assets.USDCAssetPubnet).
-			Return(decimal.Zero, errors.New("no trustline exists")).
+			Return(decimal.Zero, fmt.Errorf("%w: no trustline exists", services.ErrNoBalanceForAsset)).
 			Once()
 
 		svc := &Service{
@@ -956,6 +958,34 @@ func Test_Service_validateUSDCTrustline(t *testing.T) {
 		err := svc.validateUSDCTrustline(ctx)
 		assert.ErrorIs(t, err, ErrBridgeUSDCTrustlineRequired)
 		assert.ErrorContains(t, err, "no trustline exists")
+	})
+
+	t.Run("a balance read failure is not reported as a missing trustline", func(t *testing.T) {
+		mockDistAccountResolver := sigMocks.NewMockDistributionAccountResolver(t)
+		mockDistAccountService := mocks.NewMockDistributionAccountService(t)
+		testDistAccount := schema.TransactionAccount{
+			Address: "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN",
+		}
+
+		mockDistAccountResolver.
+			On("DistributionAccountFromContext", ctx).
+			Return(testDistAccount, nil).
+			Once()
+
+		mockDistAccountService.
+			On("GetBalance", ctx, &testDistAccount, assets.USDCAssetTestnet).
+			Return(decimal.Zero, errors.New("horizon timeout")).
+			Once()
+
+		svc := &Service{
+			distributionAccountResolver: mockDistAccountResolver,
+			distributionAccountService:  mockDistAccountService,
+			networkType:                 utils.TestnetNetworkType,
+		}
+
+		err := svc.validateUSDCTrustline(ctx)
+		assert.NotErrorIs(t, err, ErrBridgeUSDCTrustlineRequired)
+		assert.ErrorContains(t, err, "horizon timeout")
 	})
 
 	t.Run("🎉 successfully validates USDC trustline on testnet with 0 balance", func(t *testing.T) {

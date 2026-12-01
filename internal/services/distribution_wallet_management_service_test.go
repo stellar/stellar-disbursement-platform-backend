@@ -376,13 +376,16 @@ func Test_DistributionWalletManagementService_PromoteToDefault_bridge(t *testing
 		before, gErr := models.DistributionWallets.GetDefault(ctx, dbConnectionPool)
 		require.NoError(t, gErr)
 		w := newWallet(t, "redirect-fails")
+		bridgeErr := errors.New("bridge down")
 		bridgeOnRamp := mocks.NewMockBridgeOnRamp(t)
-		bridgeOnRamp.On("RedirectVirtualAccount", mock.Anything, "customer-123", "va-123", paysWallet(w)).Return(errors.New("bridge down")).Once()
+		bridgeOnRamp.On("RedirectVirtualAccount", mock.Anything, "customer-123", "va-123", paysWallet(w)).Return(bridgeErr).Once()
 		svc, sErr := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5, bridgeOnRamp)
 		require.NoError(t, sErr)
 
 		_, pErr := svc.PromoteToDefault(ctx, w.ID, nil)
 		require.ErrorIs(t, pErr, ErrBridgeOnRampNotUpdated)
+		// The Bridge error must stay matchable: the handler maps a wrapped missing-trustline error to 400.
+		require.ErrorIs(t, pErr, bridgeErr)
 
 		after, gErr := models.DistributionWallets.GetDefault(ctx, dbConnectionPool)
 		require.NoError(t, gErr)

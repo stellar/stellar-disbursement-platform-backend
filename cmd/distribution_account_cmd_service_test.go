@@ -856,6 +856,17 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 			Type:    wallet.AccountType,
 			Status:  wallet.AccountStatus,
 		}
+		// The tenant has a Bridge virtual account, yet rotating a non-default wallet must not call Bridge.
+		_, insertErr := dbConnectionPool.ExecContext(ctx, `
+			INSERT INTO bridge_integration (
+				status, kyc_link_id, customer_id, opted_in_by, opted_in_at,
+				virtual_account_id, virtual_account_created_by, virtual_account_created_at
+			) VALUES (
+				'READY_FOR_DEPOSIT', 'kyc-link-123', 'customer-123', 'user-123', NOW(),
+				'va-123', 'user-123', NOW()
+			)`)
+		require.NoError(t, insertErr)
+		t.Cleanup(func() { data.CleanupBridgeIntegration(t, ctx, dbConnectionPool) })
 
 		submitterEngine, horizonClientMock, signerRouterMock, distAccResolverMock := newSubmitterEngine(t)
 		distAccServiceMock := mocks.NewMockDistributionAccountService(t)
@@ -872,6 +883,7 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 			nativeAssetBootstrapAmount: 5,
 			models:                     models,
 			walletKeyService:           walletKeyService,
+			bridgeOnRamp:               mocks.NewMockBridgeOnRamp(t), // no expectations: any Bridge call fails the test
 			walletID:                   wallet.ID,
 		}
 		require.NoError(t, service.rotateDistributionAccount(tenantCtx))
