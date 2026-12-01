@@ -32,7 +32,7 @@ func Test_OutboxEmission_RealFlows(t *testing.T) {
 	require.NoError(t, err)
 	walletKeyService, err := tssSvc.NewDistributionWalletKeyService(dbConnectionPool, keypair.MustRandom().Seed())
 	require.NoError(t, err)
-	walletSvc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5)
+	walletSvc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5, nil)
 	require.NoError(t, err)
 	disbursementSvc := &DisbursementManagementService{Models: models}
 

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/shopspring/decimal"
@@ -50,6 +51,8 @@ type DistributionAccountService struct {
 	// walletID selects which distribution wallet to rotate. Empty means the tenant's default
 	// wallet, i.e. the tenant distribution account.
 	walletID string
+	// bridgeOnRamp redirects the tenant's Bridge virtual account when the default is rotated; nil when Bridge is off.
+	bridgeOnRamp services.BridgeOnRamp
 }
 
 // rotateDistributionAccount rotates a distribution account by creating a new account from the old account,
@@ -154,12 +157,14 @@ func (s *DistributionAccountService) rotateDefaultAccount(ctx context.Context, o
 		return fmt.Errorf("syncing default distribution wallet: %w", err)
 	}
 
-	// 4. Delete the old account
+	// 4. Delete the old account.
+	var deleteErr error
 	if err = s.submitterEngine.Delete(ctx, oldAccount); err != nil {
-		return fmt.Errorf("deleting old account: %w", err)
+		deleteErr = fmt.Errorf("deleting old account: %w", err)
 	}
 
-	return nil
+	// 5. Point the Bridge virtual account at the new account.
+	return errors.Join(deleteErr, s.redirectBridgeOnRamp(ctx, *newAccount))
 }
 
 // syncDefaultWalletRow makes the tenant schema's default distribution wallet row mirror the
@@ -172,6 +177,31 @@ func (s *DistributionAccountService) syncDefaultWalletRow(ctx context.Context, n
 
 	log.Ctx(ctx).Infof("🔗 Default distribution wallet now points at account %q", address)
 
+	return nil
+}
+
+// bridgeRepairHint tells the operator how the tenant can point a stale Bridge virtual account at the default account.
+const bridgeRepairHint = `Ask the tenant's Owner or Financial Controller to call PATCH /bridge-integration {"status":"READY_FOR_DEPOSIT"} to point it at the default account`
+
+// redirectBridgeOnRamp points the tenant's Bridge virtual account, if it has one, at the rotated account.
+func (s *DistributionAccountService) redirectBridgeOnRamp(ctx context.Context, newAccount schema.TransactionAccount) error {
+	integration, err := s.models.BridgeIntegration.Get(ctx)
+	if err != nil {
+		if errors.Is(err, data.ErrRecordNotFound) {
+			return nil
+		}
+		return fmt.Errorf("rotation completed, but checking for a Bridge virtual account failed: %w. %s", err, bridgeRepairHint)
+	}
+	if integration.CustomerID == nil || integration.VirtualAccountID == nil {
+		return nil
+	}
+	if s.bridgeOnRamp == nil {
+		return fmt.Errorf("rotation completed, but the Bridge on-ramp was not redirected because Bridge isn't configured for this command. %s", bridgeRepairHint)
+	}
+	if err = s.bridgeOnRamp.RedirectVirtualAccount(ctx, *integration.CustomerID, *integration.VirtualAccountID, newAccount); err != nil {
+		log.Ctx(ctx).Errorf("Redirecting the Bridge virtual account after rotation failed: %v", err)
+		return fmt.Errorf("rotation completed, but the Bridge on-ramp could not be redirected to the new account (see the log). %s", bridgeRepairHint)
+	}
 	return nil
 }
 

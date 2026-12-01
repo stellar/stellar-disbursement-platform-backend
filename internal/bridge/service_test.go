@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/services"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/assets"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 	sigMocks "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine/signing/mocks"
@@ -270,7 +272,7 @@ func Test_Service_OptInToBridge(t *testing.T) {
 		mockDistAccountService := mocks.NewMockDistributionAccountService(t)
 		mockDistAccountService.
 			On("GetBalance", mock.Anything, mock.Anything, assets.USDCAssetTestnet).
-			Return(decimal.Zero, errors.New("no trustline found")).
+			Return(decimal.Zero, fmt.Errorf("%w: no trustline found", services.ErrNoBalanceForAsset)).
 			Once()
 		svc.distributionAccountService = mockDistAccountService
 
@@ -505,6 +507,53 @@ func Test_Service_GetBridgeIntegration(t *testing.T) {
 		assert.Equal(t, vaResponse, result.VirtualAccountDetails)
 		assert.Equal(t, "user-123", *result.VirtualAccountCreatedBy)
 		assert.NotNil(t, result.VirtualAccountCreatedAt)
+	})
+
+	t.Run("destination mismatch is reported against the default account", func(t *testing.T) {
+		defaultAddress := "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN"
+		testCases := []struct {
+			name         string
+			destination  string
+			wantMismatch bool
+		}{
+			{name: "pays the default account", destination: defaultAddress, wantMismatch: false},
+			{name: "pays another account", destination: "GDAYSMSMEXAQJJOIQUW4VP6B5SRSAF24HCDAQHHNX2Y367LWYA4Z6WLE", wantMismatch: true},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				data.CleanupBridgeIntegration(t, ctx, dbcp)
+				_, err := models.DBConnectionPool.ExecContext(ctx, `
+					INSERT INTO bridge_integration (
+						status, kyc_link_id, customer_id, opted_in_by, opted_in_at,
+						virtual_account_id, virtual_account_created_by, virtual_account_created_at
+					) VALUES (
+						'READY_FOR_DEPOSIT', 'kyc-link-123', 'customer-123', 'user-123', NOW(),
+						'va-123', 'user-123', NOW()
+					)
+				`)
+				require.NoError(t, err)
+
+				mockClient := NewMockClient(t)
+				mockClient.On("GetCustomer", ctx, "customer-123").Return(&CustomerInfo{ID: "customer-123", Status: CustomerStatusActive}, nil).Once()
+				mockClient.On("GetVirtualAccount", ctx, "customer-123", "va-123").Return(&VirtualAccountInfo{
+					ID:          "va-123",
+					Destination: VirtualAccountDestination{Address: tc.destination},
+				}, nil).Once()
+
+				svc := createService(t, mockClient, models)
+				mockDistAccountResolver := sigMocks.NewMockDistributionAccountResolver(t)
+				mockDistAccountResolver.
+					On("DistributionAccountFromContext", ctx).
+					Return(schema.TransactionAccount{Address: defaultAddress, Type: schema.DistributionAccountStellarDBVault}, nil).
+					Once()
+				svc.distributionAccountResolver = mockDistAccountResolver
+
+				result, err := svc.GetBridgeIntegration(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantMismatch, result.DestinationMismatch)
+			})
+		}
 	})
 }
 
@@ -743,6 +792,96 @@ func Test_Service_CreateVirtualAccount(t *testing.T) {
 	})
 }
 
+func Test_Service_RedirectVirtualAccount(t *testing.T) {
+	ctx := context.Background()
+	oldAddress := "GDAYSMSMEXAQJJOIQUW4VP6B5SRSAF24HCDAQHHNX2Y367LWYA4Z6WLE"
+	newAccount := schema.TransactionAccount{
+		Address: "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN",
+		Type:    schema.DistributionAccountStellarDBVault,
+	}
+	liveVA := &VirtualAccountInfo{ID: "va-123", Destination: VirtualAccountDestination{
+		PaymentRail: "stellar", Currency: "usdc", Address: oldAddress, BlockchainMemo: "sdp-memo",
+	}}
+	wantRequest := UpdateVirtualAccountRequest{Destination: VirtualAccountDestination{
+		PaymentRail: "stellar", Currency: "usdc", Address: newAccount.Address, BlockchainMemo: "sdp-memo",
+	}}
+	redirectedVA := &VirtualAccountInfo{ID: "va-123", Destination: wantRequest.Destination}
+
+	testCases := []struct {
+		name            string
+		to              schema.TransactionAccount
+		prepareMocks    func(mClient *MockClient, mDistAccountService *mocks.MockDistributionAccountService)
+		wantErrIs       error
+		wantErrContains string
+	}{
+		{
+			name:            "refuses a target that is not a Stellar account",
+			to:              schema.TransactionAccount{Type: schema.DistributionAccountCircleDBVault},
+			wantErrContains: "can only be redirected to a Stellar account",
+		},
+		{
+			name: "does nothing when it already pays the target",
+			to:   newAccount,
+			prepareMocks: func(mClient *MockClient, _ *mocks.MockDistributionAccountService) {
+				mClient.On("GetVirtualAccount", ctx, "customer-123", "va-123").Return(redirectedVA, nil).Once()
+			},
+		},
+		{
+			name: "target has no USDC trustline",
+			to:   newAccount,
+			prepareMocks: func(mClient *MockClient, mDistAccountService *mocks.MockDistributionAccountService) {
+				mClient.On("GetVirtualAccount", ctx, "customer-123", "va-123").Return(liveVA, nil).Once()
+				mDistAccountService.On("GetBalance", ctx, &newAccount, assets.USDCAssetTestnet).Return(decimal.Zero, fmt.Errorf("%w: trustline not found", services.ErrNoBalanceForAsset)).Once()
+			},
+			wantErrIs: ErrBridgeUSDCTrustlineRequired,
+		},
+		{
+			name: "Bridge reports a different address",
+			to:   newAccount,
+			prepareMocks: func(mClient *MockClient, mDistAccountService *mocks.MockDistributionAccountService) {
+				mClient.On("GetVirtualAccount", ctx, "customer-123", "va-123").Return(liveVA, nil).Once()
+				mDistAccountService.On("GetBalance", ctx, &newAccount, assets.USDCAssetTestnet).Return(decimal.NewFromInt(100), nil).Once()
+				mClient.On("UpdateVirtualAccount", ctx, "customer-123", "va-123", wantRequest).Return(liveVA, nil).Once()
+			},
+			wantErrIs: ErrBridgeVirtualAccountNotRedirected,
+		},
+		{
+			name: "redirects with the full destination and the live memo",
+			to:   newAccount,
+			prepareMocks: func(mClient *MockClient, mDistAccountService *mocks.MockDistributionAccountService) {
+				mClient.On("GetVirtualAccount", ctx, "customer-123", "va-123").Return(liveVA, nil).Once()
+				mDistAccountService.On("GetBalance", ctx, &newAccount, assets.USDCAssetTestnet).Return(decimal.NewFromInt(100), nil).Once()
+				mClient.On("UpdateVirtualAccount", ctx, "customer-123", "va-123", wantRequest).Return(redirectedVA, nil).Once()
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mClient := NewMockClient(t)
+			mDistAccountService := mocks.NewMockDistributionAccountService(t)
+			if tc.prepareMocks != nil {
+				tc.prepareMocks(mClient, mDistAccountService)
+			}
+			svc := &Service{
+				client:                     mClient,
+				distributionAccountService: mDistAccountService,
+				networkType:                utils.TestnetNetworkType,
+			}
+
+			err := svc.RedirectVirtualAccount(ctx, "customer-123", "va-123", tc.to)
+			switch {
+			case tc.wantErrIs != nil:
+				assert.ErrorIs(t, err, tc.wantErrIs)
+			case tc.wantErrContains != "":
+				assert.ErrorContains(t, err, tc.wantErrContains)
+			default:
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func Test_Service_validateUSDCTrustline(t *testing.T) {
 	ctx := context.Background()
 
@@ -779,7 +918,7 @@ func Test_Service_validateUSDCTrustline(t *testing.T) {
 
 		mockDistAccountService.
 			On("GetBalance", ctx, &testDistAccount, assets.USDCAssetTestnet).
-			Return(decimal.Zero, errors.New("trustline not found")).
+			Return(decimal.Zero, fmt.Errorf("%w: trustline not found", services.ErrNoBalanceForAsset)).
 			Once()
 
 		svc := &Service{
@@ -807,7 +946,7 @@ func Test_Service_validateUSDCTrustline(t *testing.T) {
 
 		mockDistAccountService.
 			On("GetBalance", ctx, &testDistAccount, assets.USDCAssetPubnet).
-			Return(decimal.Zero, errors.New("no trustline exists")).
+			Return(decimal.Zero, fmt.Errorf("%w: no trustline exists", services.ErrNoBalanceForAsset)).
 			Once()
 
 		svc := &Service{
@@ -819,6 +958,34 @@ func Test_Service_validateUSDCTrustline(t *testing.T) {
 		err := svc.validateUSDCTrustline(ctx)
 		assert.ErrorIs(t, err, ErrBridgeUSDCTrustlineRequired)
 		assert.ErrorContains(t, err, "no trustline exists")
+	})
+
+	t.Run("a balance read failure is not reported as a missing trustline", func(t *testing.T) {
+		mockDistAccountResolver := sigMocks.NewMockDistributionAccountResolver(t)
+		mockDistAccountService := mocks.NewMockDistributionAccountService(t)
+		testDistAccount := schema.TransactionAccount{
+			Address: "GCKFBEIYTKP5RDBPFKWYFVQNMZ5KMGMW3RFKAWJ3CCDQPWXEMFXH7YDN",
+		}
+
+		mockDistAccountResolver.
+			On("DistributionAccountFromContext", ctx).
+			Return(testDistAccount, nil).
+			Once()
+
+		mockDistAccountService.
+			On("GetBalance", ctx, &testDistAccount, assets.USDCAssetTestnet).
+			Return(decimal.Zero, errors.New("horizon timeout")).
+			Once()
+
+		svc := &Service{
+			distributionAccountResolver: mockDistAccountResolver,
+			distributionAccountService:  mockDistAccountService,
+			networkType:                 utils.TestnetNetworkType,
+		}
+
+		err := svc.validateUSDCTrustline(ctx)
+		assert.NotErrorIs(t, err, ErrBridgeUSDCTrustlineRequired)
+		assert.ErrorContains(t, err, "horizon timeout")
 	})
 
 	t.Run("🎉 successfully validates USDC trustline on testnet with 0 balance", func(t *testing.T) {
