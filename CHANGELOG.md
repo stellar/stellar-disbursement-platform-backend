@@ -26,14 +26,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Fix embedded wallet passkey login for passkeys that are not backup-eligible. [#1266](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1266)
 - Bound embedded wallet passkey attestation cost. [#1267](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1267)
 - Remove receiver write access from the Approver role. [#1269](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1269)
+- Prevent concurrent forgot-password requests from exhausting database pool. [#1271](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1271)
+- Prevent concurrent registration verification requests from exhausting database pool. [#1273](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1273)
+- Make unbuildable and unstorable TSS transaction failures terminal. [#1275](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1275)
 - Reject UTF-16/32 encoding and repeated columns in disbursement CSVs. [#1278](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1278)
 - Disable keep-alive for webhook deliveries. [#1280](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1280)
+- Reject a changed wallet memo when uploading disbursement instructions. [#1281](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1281)
 - Redirect Bridge virtual account when default distribution account changes. [#1284](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1284)
 
 ### Security and Dependencies
 
 - Fence TSS job writes with the job's lock. [#1258](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1258)
 - Bind the SEP-24 interactive deposit token to the authenticated SEP-10/SEP-45 subject. [#1259](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1259)
+- Ignore RUSTSEC-2026-0620 in contracts cargo audit. [#1283](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1283)
 
 ## [7.1.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.1.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.0.0...7.1.0))
 
