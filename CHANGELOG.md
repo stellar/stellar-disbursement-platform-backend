@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Disable keep-alive for webhook deliveries. [#1280](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1280)
 - Reject a changed wallet memo when uploading disbursement instructions. [#1281](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1281)
 - Stop auto-registering embedded wallets while a verified payment is pending. [#1282](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1282)
+- Keep message content out of OTP send errors and logs. [#1285](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1285)
 
 ### Security and Dependencies
 

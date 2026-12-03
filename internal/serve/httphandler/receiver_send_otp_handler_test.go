@@ -333,7 +333,7 @@ func Test_ReceiverSendOTPHandler_ServeHTTP_otpHandlerIsCalled(t *testing.T) {
 						assert.Contains(t, entries[0].Message, wantLog)
 					},
 					wantStatusCode: http.StatusInternalServerError,
-					wantBody:       fmt.Sprintf(`{"error":"Failed to send OTP message, reason: sending OTP message: cannot send OTP message through %s to %s: failed calling message dispatcher", "error_code": "500_9"}`, utils.Humanize(string(contactType)), truncatedContactInfo),
+					wantBody:       `{"error":"Failed to send OTP message", "error_code": "500_9"}`,
 				},
 				{
 					name:                   fmt.Sprintf("%s/%s/🟡 (200-Ok) with false positive", contactType, verificationField),
@@ -505,9 +505,10 @@ func Test_ReceiverSendOTPHandler_sendOTP(t *testing.T) {
 		shouldDispatcherFail   bool
 	}{
 		{
-			name:                   "dispacher fails",
+			name:                   "dispatcher fails",
 			overrideOrgOTPTemplate: defaultOTPMessageTemplate,
 			wantMessage:            fmt.Sprintf("246810 is your %s verification code. If you did not request this code, please ignore. Do not share your code with anyone.", organization.Name),
+			shouldDispatcherFail:   true,
 		},
 		{
 			name:                   "🎉 successful with default message",
@@ -583,7 +584,12 @@ func Test_ReceiverSendOTPHandler_sendOTP(t *testing.T) {
 				require.NoError(t, err)
 
 				err := handler.sendOTP(ctx, contactType, contactInfo, otp)
-				require.NoError(t, err)
+				if tc.shouldDispatcherFail {
+					wantErr := fmt.Sprintf("cannot send OTP message through %s to %s: error sending message", utils.Humanize(string(contactType)), utils.TruncateString(contactInfo, 3))
+					require.EqualError(t, err, wantErr)
+				} else {
+					require.NoError(t, err)
+				}
 			})
 		}
 	}
@@ -751,8 +757,8 @@ func Test_ReceiverSendOTPHandler_handleOTPForReceiver(t *testing.T) {
 			wantHTTPErr: func(contactType data.ReceiverContactType, r data.Receiver) *httperror.HTTPError {
 				contactTypeStr := utils.Humanize(string(contactType))
 				truncatedContactInfo := utils.TruncateString(r.ContactByType(contactType), 3)
-				err := fmt.Errorf("sending OTP message: %w", fmt.Errorf("cannot send OTP message through %s to %s: %w", contactTypeStr, truncatedContactInfo, errors.New("error sending message")))
-				return httperror.InternalError(ctx, "Failed to send OTP message, reason: "+err.Error(), err, nil).WithErrorCode(httperror.Code500_9)
+				err := fmt.Errorf("cannot send OTP message through %s to %s: %w", contactTypeStr, truncatedContactInfo, errors.New("error sending message"))
+				return httperror.InternalError(ctx, "Failed to send OTP message", err, nil).WithErrorCode(httperror.Code500_9)
 			},
 		},
 		{
