@@ -106,9 +106,8 @@ func (m Message) SupportedChannels() []MessageChannel {
 }
 
 func (m Message) String() string {
-	return fmt.Sprintf("Message{ToPhoneNumber: %s, ToEmail: %s, Message: %s, Title: %s}",
+	return fmt.Sprintf("Message{Type: %s, ToPhoneNumber: %s, ToEmail: %s}",
+		m.Type,
 		utils.TruncateString(m.ToPhoneNumber, 3),
-		utils.TruncateString(m.ToEmail, 3),
-		utils.TruncateString(m.Body, 3),
-		utils.TruncateString(m.Title, 3))
+		utils.TruncateString(m.ToEmail, 3))
 }

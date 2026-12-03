@@ -3,7 +3,6 @@ package message
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,7 +104,7 @@ func Test_MessageDispatcher_SendMessage(t *testing.T) {
 			channelPriority:   []MessageChannel{MessageChannelEmail, MessageChannelSMS},
 			supportedChannels: []MessageChannel{},
 			setupMock:         func(emailClientMock *MessengerClientMock, smsClientMock *MessengerClientMock) {},
-			expectedErr:       fmt.Errorf("no valid channel found for message %s", emptyMessage),
+			expectedErr:       errors.New("no valid channel found for message Message{Type: , ToPhoneNumber: , ToEmail: }"),
 		},
 		{
 			name:              "fail when message with wrong format",
@@ -116,7 +115,7 @@ func Test_MessageDispatcher_SendMessage(t *testing.T) {
 				smsClientMock.AssertNotCalled(t, "SendMessage", emailMessage)
 				emailClientMock.AssertNotCalled(t, "SendMessage", emailMessage)
 			},
-			expectedErr: fmt.Errorf("unable to send message %s using any of the supported channels [%v]", emailMessage, map[MessageChannel]bool{MessageChannelEmail: true}),
+			expectedErr: errors.New("unable to send message Message{Type: , ToPhoneNumber: , ToEmail: mym...org} using any of the supported channels [map[EMAIL:true]]"),
 		},
 		{
 			name:              "successful when single supported channel (e-mail)",
@@ -201,7 +200,7 @@ func Test_MessageDispatcher_SendMessage(t *testing.T) {
 					Return(errors.New("send error")).
 					Once()
 			},
-			expectedErr: fmt.Errorf("unable to send message %s using any of the supported channels [%v]", multiChannelMessage, map[MessageChannel]bool{MessageChannelEmail: true, MessageChannelSMS: true}),
+			expectedErr: errors.New("unable to send message Message{Type: , ToPhoneNumber: +14...111, ToEmail: mym...org} using any of the supported channels [map[EMAIL:true SMS:true]]"),
 		},
 	}
 
