@@ -809,7 +809,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletA.ID,
 			Asset:    *asset1,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementA1.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementA1.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -824,7 +823,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletA.ID,
 			Asset:    *asset2,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementA2.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementA2.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -838,7 +836,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletB.ID,
 			Asset:    *asset1,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementB1.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementB1.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -852,7 +849,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletB.ID,
 			Asset:    *asset2,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementB2.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementB2.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -866,7 +862,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletC.ID,
 			Asset:    *asset1,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementC1.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementC1.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -880,7 +875,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletC.ID,
 			Asset:    *asset2,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementC2.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementC2.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -894,7 +888,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletD.ID,
 			Asset:    *asset1,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementD1.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementD1.VerificationField,
 		},
 		{
 			ReceiverWallet: ReceiverWallet{
@@ -908,7 +901,6 @@ func Test_GetAssetsPerReceiverWallet(t *testing.T) {
 			WalletID: walletD.ID,
 			Asset:    *asset2,
 			DisbursementReceiverRegistrationMsgTemplate: &disbursementD2.ReceiverRegistrationMessageTemplate,
-			VerificationField: disbursementD2.VerificationField,
 		},
 	}
 

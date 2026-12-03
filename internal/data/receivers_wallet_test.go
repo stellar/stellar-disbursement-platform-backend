@@ -2144,6 +2144,90 @@ func TestReceiverWalletModel_HasPaymentsInProgress(t *testing.T) {
 	}
 }
 
+func Test_ReceiverWalletModel_HasPendingVerification(t *testing.T) {
+	ctx := context.Background()
+	models := SetupModels(t)
+	dbPool := models.DBConnectionPool
+
+	receiver := CreateReceiverFixture(t, ctx, dbPool, &Receiver{})
+	wallet := CreateDefaultWalletFixture(t, ctx, dbPool)
+	rw := CreateReceiverWalletFixture(t, ctx, dbPool, receiver.ID, wallet.ID, ReadyReceiversWalletStatus)
+	otherWallet := CreateWalletFixture(t, ctx, dbPool, "other-wallet", "https://other-wallet.example", "other-wallet.example", "other-wallet://")
+	otherRW := CreateReceiverWalletFixture(t, ctx, dbPool, receiver.ID, otherWallet.ID, ReadyReceiversWalletStatus)
+
+	verified := CreateDisbursementFixture(t, ctx, dbPool, models.Disbursements, &Disbursement{Wallet: wallet, VerificationField: VerificationTypeDateOfBirth})
+	otherVerified := CreateDisbursementFixture(t, ctx, dbPool, models.Disbursements, &Disbursement{Wallet: otherWallet, VerificationField: VerificationTypeDateOfBirth})
+	unverified := CreateDisbursementFixture(t, ctx, dbPool, models.Disbursements, &Disbursement{Wallet: wallet})
+	// The fixture defaults to DATE_OF_BIRTH; "None" is stored as NULL.
+	_, err := dbPool.ExecContext(ctx, "UPDATE disbursements SET verification_field = NULL WHERE id = $1", unverified.ID)
+	require.NoError(t, err)
+
+	type payment struct {
+		disbursement   *Disbursement // nil for a direct payment
+		receiverWallet *ReceiverWallet
+		status         PaymentStatus
+	}
+
+	testCases := []struct {
+		name     string
+		payments []payment
+		want     bool
+	}{
+		{name: "no payments", want: false},
+		{name: "verified DRAFT", payments: []payment{{verified, rw, DraftPaymentStatus}}, want: true},
+		{name: "verified READY", payments: []payment{{verified, rw, ReadyPaymentStatus}}, want: true},
+		{name: "verified PAUSED", payments: []payment{{verified, rw, PausedPaymentStatus}}, want: true},
+		{name: "verified CANCELED", payments: []payment{{verified, rw, CanceledPaymentStatus}}, want: false},
+		{name: "verified PENDING", payments: []payment{{verified, rw, PendingPaymentStatus}}, want: false},
+		{name: "verified SUCCESS", payments: []payment{{verified, rw, SuccessPaymentStatus}}, want: false},
+		{name: "verified FAILED", payments: []payment{{verified, rw, FailedPaymentStatus}}, want: false},
+		{name: "unverified READY", payments: []payment{{unverified, rw, ReadyPaymentStatus}}, want: false},
+		{name: "direct READY", payments: []payment{{nil, rw, ReadyPaymentStatus}}, want: false},
+		{name: "verified READY on another receiver wallet", payments: []payment{{otherVerified, otherRW, ReadyPaymentStatus}}, want: false},
+		{name: "unverified READY and verified DRAFT", payments: []payment{{unverified, rw, ReadyPaymentStatus}, {verified, rw, DraftPaymentStatus}}, want: true},
+		{name: "direct READY and verified DRAFT", payments: []payment{{nil, rw, ReadyPaymentStatus}, {verified, rw, DraftPaymentStatus}}, want: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, p := range tc.payments {
+				paymentType := PaymentTypeDirect
+				if p.disbursement != nil {
+					paymentType = PaymentTypeDisbursement
+				}
+				CreatePaymentFixture(t, ctx, dbPool, models.Payment, &Payment{
+					Amount:         "100",
+					Asset:          *verified.Asset,
+					Status:         p.status,
+					ReceiverWallet: p.receiverWallet,
+					Disbursement:   p.disbursement,
+					Type:           paymentType,
+				})
+			}
+			t.Cleanup(func() {
+				DeleteAllPaymentsFixtures(t, ctx, dbPool)
+			})
+
+			dbTx, err := dbPool.BeginTxx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, dbTx.Rollback()) }()
+
+			got, err := models.ReceiverWallet.HasPendingVerification(ctx, dbTx, rw.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("returns ErrRecordNotFound for an unknown receiver wallet", func(t *testing.T) {
+		dbTx, err := dbPool.BeginTxx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, dbTx.Rollback()) }()
+
+		_, err = models.ReceiverWallet.HasPendingVerification(ctx, dbTx, "unknown-id")
+		require.ErrorIs(t, err, ErrRecordNotFound)
+	})
+}
+
 func Test_ReceiverWalletModel_Insert_StellarAddressConstraint(t *testing.T) {
 	ctx := context.Background()
 	models := SetupModels(t)

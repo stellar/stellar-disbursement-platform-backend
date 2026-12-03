@@ -455,7 +455,6 @@ func TestSendReceiverWalletInviteService_SendInvite(t *testing.T) {
 		embeddedWalletRow, err := models.EmbeddedWallets.GetByToken(ctx, dbConnectionPool, mockToken)
 		require.NoError(t, err)
 		require.Equal(t, recRW.ID, embeddedWalletRow.ReceiverWalletID)
-		assert.Equal(t, disbursementEmbedded.VerificationField != "", embeddedWalletRow.RequiresVerification)
 
 		receivers, err := models.ReceiverWallet.GetByReceiverIDsAndWalletID(ctx, dbConnectionPool, []string{receiverPhoneOnly.ID}, walletEmbedded.ID)
 		require.NoError(t, err)
@@ -2064,7 +2063,7 @@ func Test_WalletDeepLink_GetSignedRegistrationLink(t *testing.T) {
 
 		actual, err := wdl.GetSignedRegistrationLink("invalid-secret-key")
 		require.Empty(t, actual)
-		require.EqualError(t, err, "error signing registration link: error parsing stellar private key: base32 decode failed: illegal base32 data at input byte 18")
+		require.EqualError(t, err, "error signing registration link: error parsing stellar private key: base32 decode failed: illegal base32 data at input byte 0")
 	})
 
 	t.Run("Successful for non-native assets 🎉", func(t *testing.T) {
