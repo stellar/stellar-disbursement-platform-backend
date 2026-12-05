@@ -14,11 +14,34 @@ type HTTPClientInterface interface {
 	PostForm(url string, data url.Values) (resp *http.Response, err error)
 }
 
-const TimeoutClientInSeconds = 40
+const (
+	TimeoutClientInSeconds = 40
+	MaxResponseHeaderBytes = 32 << 10
+)
 
-// DefaultClient returns a default HTTP client with a timeout.
+// defaultTransport is built once so every DefaultClient shares one connection pool.
+var defaultTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxResponseHeaderBytes = MaxResponseHeaderBytes
+	return t
+}()
+
+// noKeepAliveTransport is defaultTransport without connection reuse, for hosts the caller picks.
+var noKeepAliveTransport = func() *http.Transport {
+	t := defaultTransport.Clone()
+	t.DisableKeepAlives = true
+	t.IdleConnTimeout = time.Second
+	return t
+}()
+
+// DefaultClient returns a default HTTP client with a timeout and a response header size limit.
 func DefaultClient() HTTPClientInterface {
-	return &http.Client{Timeout: TimeoutClientInSeconds * time.Second}
+	return &http.Client{Timeout: TimeoutClientInSeconds * time.Second, Transport: defaultTransport}
+}
+
+// NoKeepAliveClient returns a DefaultClient that closes its connection after every request.
+func NoKeepAliveClient() HTTPClientInterface {
+	return &http.Client{Timeout: TimeoutClientInSeconds * time.Second, Transport: noKeepAliveTransport}
 }
 
 var (
