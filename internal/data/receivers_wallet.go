@@ -697,6 +697,40 @@ func (rw *ReceiverWalletModel) UpdateInvitationSentAt(ctx context.Context, sqlEx
 	return receiverWallets, nil
 }
 
+// HasPendingVerification reports whether any DRAFT, READY or PAUSED disbursement payment of the receiver wallet requires verification.
+// It locks the receiver wallet first, so payments inserted concurrently are seen by the check.
+func (rw *ReceiverWalletModel) HasPendingVerification(ctx context.Context, dbTx db.DBTransaction, receiverWalletID string) (bool, error) {
+	var lockedID string
+	err := dbTx.GetContext(ctx, &lockedID, `SELECT id FROM receiver_wallets WHERE id = $1 FOR UPDATE`, receiverWalletID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrRecordNotFound
+		}
+		return false, fmt.Errorf("locking receiver wallet: %w", err)
+	}
+
+	// A separate statement, so its snapshot includes payments committed while waiting for the lock.
+	query := `
+		SELECT EXISTS (
+			SELECT 1
+			FROM
+				payments p
+				JOIN disbursements d ON d.id = p.disbursement_id
+			WHERE
+				p.receiver_wallet_id = $1
+				AND p.status = ANY($2)
+				AND d.verification_field IS NOT NULL
+		)
+	`
+	var hasPendingVerification bool
+	err = dbTx.GetContext(ctx, &hasPendingVerification, query, receiverWalletID, pq.Array([]PaymentStatus{DraftPaymentStatus, ReadyPaymentStatus, PausedPaymentStatus}))
+	if err != nil {
+		return false, fmt.Errorf("checking pending verification: %w", err)
+	}
+
+	return hasPendingVerification, nil
+}
+
 type ReceiverWalletUpdate struct {
 	Status             ReceiversWalletStatus `db:"status"`
 	SEP24TransactionID string                `db:"sep24_transaction_id"`
