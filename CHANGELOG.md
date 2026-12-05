@@ -32,7 +32,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Reject UTF-16/32 encoding and repeated columns in disbursement CSVs. [#1278](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1278)
 - Disable keep-alive for webhook deliveries. [#1280](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1280)
 - Reject a changed wallet memo when uploading disbursement instructions. [#1281](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1281)
-- Limit response header size and connection reuse for client domain lookups. [#NNNN](https://github.com/stellar/stellar-disbursement-platform-backend/pull/NNNN)
+- Stop auto-registering embedded wallets while a verified payment is pending. [#1282](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1282)
+- Reconcile distribution account rotation by inner tx hash. [#1286](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1286)
+- Limit response header size and connection reuse for client domain lookups. [#1288](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1288)
 
 ### Security and Dependencies
 
