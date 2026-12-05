@@ -22,7 +22,7 @@ func withTestCert(transport *http.Transport, server *httptest.Server) *http.Clie
 	pool.AddCert(server.Certificate())
 	clone := transport.Clone()
 	clone.TLSClientConfig = &tls.Config{RootCAs: pool}
-	return &http.Client{Transport: clone}
+	return &http.Client{Transport: clone, Timeout: 10 * time.Second}
 }
 
 // newTestServer starts an HTTP/1.1 or HTTP/2 (TLS) test server and counts the connections it accepts.

@@ -30,6 +30,7 @@ var defaultTransport = func() *http.Transport {
 var noKeepAliveTransport = func() *http.Transport {
 	t := defaultTransport.Clone()
 	t.DisableKeepAlives = true
+	// Closes connections whose dial finished after their request gave up; HTTP/2 would keep them for 90 s.
 	t.IdleConnTimeout = time.Second
 	return t
 }()
