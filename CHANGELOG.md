@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Reject a changed wallet memo when uploading disbursement instructions. [#1281](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1281)
 - Stop auto-registering embedded wallets while a verified payment is pending. [#1282](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1282)
 - Reconcile distribution account rotation by inner tx hash. [#1286](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1286)
+- Register a new Circle recipient when a receiver's address or memo changes. [#1287](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1287)
 
 ### Security and Dependencies
 

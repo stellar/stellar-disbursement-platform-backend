@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -22,6 +23,21 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/pkg/schema"
 	"github.com/stellar/stellar-disbursement-platform-backend/stellar-multitenant/pkg/tenant"
 )
+
+// echoRecipient answers PostRecipient with recipient id in the given status for the requested address and memo, shaped
+// like Circle's reply.
+func echoRecipient(id, status string) func(context.Context, circle.RecipientRequest) (*circle.Recipient, error) {
+	return func(_ context.Context, req circle.RecipientRequest) (*circle.Recipient, error) {
+		now := time.Now().UTC().Format(circleTimeFormat)
+		return &circle.Recipient{
+			ID: id, Chain: circle.StellarChainCode, Address: req.Address, AddressTag: req.AddressTag, Metadata: req.Metadata,
+			Status: status, CreateDate: now, UpdateDate: now,
+		}, nil
+	}
+}
+
+// circleTimeFormat is how Circle writes recipient and payout dates (microseconds).
+const circleTimeFormat = "2006-01-02T15:04:05.000000Z"
 
 func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success(t *testing.T) {
 	dbt := dbtest.Open(t)
@@ -96,12 +112,13 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success(t *testin
 						assert.Equal(t, receiverWallet.Receiver.PhoneNumber, recipientRequest.Metadata.Nickname)
 						assert.Equal(t, receiverWallet.Receiver.Email, recipientRequest.Metadata.Email)
 					}).
-					Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+					Return(echoRecipient(recipientInsertTemplate.CircleRecipientID, "active")).
 					Once()
 			},
 			assertRecipients: func(t *testing.T, initialRecipient, finalRecipient *data.CircleRecipient) {
 				assert.Equal(t, data.CircleRecipientStatusPending, initialRecipient.Status)
 				assert.Equal(t, data.CircleRecipientStatusActive, finalRecipient.Status)
+				assert.Equal(t, initialRecipient.CircleRecipientID, finalRecipient.CircleRecipientID)
 				assert.Equal(t, initialRecipient.SyncAttempts+1, finalRecipient.SyncAttempts)
 				assert.Greater(t, finalRecipient.LastSyncAttemptAt.Unix(), initialRecipient.LastSyncAttemptAt.Unix())
 				assert.NotEqual(t, initialRecipient.ResponseBody, finalRecipient.ResponseBody)
@@ -124,12 +141,12 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success(t *testin
 						assert.Equal(t, receiverWallet.Receiver.PhoneNumber, recipientRequest.Metadata.Nickname)
 						assert.Equal(t, receiverWallet.Receiver.Email, recipientRequest.Metadata.Email)
 					}).
-					Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+					Return(echoRecipient("new-circle-recipient-id", "pending")).
 					Once()
 			},
 			assertRecipients: func(t *testing.T, initialRecipient, finalRecipient *data.CircleRecipient) {
 				assert.Nil(t, initialRecipient)
-				assert.Equal(t, data.CircleRecipientStatusActive, finalRecipient.Status)
+				assert.Equal(t, data.CircleRecipientStatusPending, finalRecipient.Status)
 				assert.Equal(t, 1, finalRecipient.SyncAttempts)
 				assert.NotEmpty(t, finalRecipient.LastSyncAttemptAt)
 			},
@@ -137,6 +154,11 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success(t *testin
 	}
 
 	for _, failedStatus := range []data.CircleRecipientStatus{data.CircleRecipientStatusInactive, data.CircleRecipientStatusDenied, data.CircleRecipientStatusFailed} {
+		// Same key (hold): the same recipient, approved once the hold ends. New key (denied, failed): pending first.
+		replyID, replyStatus := "new-circle-recipient-id", data.CircleRecipientStatusPending
+		if failedStatus == data.CircleRecipientStatusInactive {
+			replyID, replyStatus = recipientInsertTemplate.CircleRecipientID, data.CircleRecipientStatusActive
+		}
 		testCases = append(testCases, TestCase{
 			name: fmt.Sprintf("recipient already exists [status=%s]", failedStatus),
 			populateInitialRecipientFn: func(t *testing.T) *data.CircleRecipient {
@@ -153,18 +175,23 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success(t *testin
 					Run(func(args mock.Arguments) {
 						recipientRequest, ok := args.Get(1).(circle.RecipientRequest)
 						require.True(t, ok)
-						assert.NotEqual(t, recipientInsertTemplate.IdempotencyKey, recipientRequest.IdempotencyKey)
+						if failedStatus == data.CircleRecipientStatusInactive {
+							assert.Equal(t, recipientInsertTemplate.IdempotencyKey, recipientRequest.IdempotencyKey) // Circle's hold
+						} else {
+							assert.NotEqual(t, recipientInsertTemplate.IdempotencyKey, recipientRequest.IdempotencyKey)
+						}
 						assert.Equal(t, receiverWallet.StellarAddress, recipientRequest.Address)
 						assert.Equal(t, circle.StellarChainCode, recipientRequest.Chain)
 						assert.Equal(t, receiverWallet.Receiver.PhoneNumber, recipientRequest.Metadata.Nickname)
 						assert.Equal(t, receiverWallet.Receiver.Email, recipientRequest.Metadata.Email)
 					}).
-					Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+					Return(echoRecipient(replyID, string(replyStatus))).
 					Once()
 			},
 			assertRecipients: func(t *testing.T, initialRecipient, finalRecipient *data.CircleRecipient) {
 				assert.Equal(t, failedStatus, initialRecipient.Status)
-				assert.Equal(t, data.CircleRecipientStatusActive, finalRecipient.Status)
+				assert.Equal(t, replyStatus, finalRecipient.Status)
+				assert.Equal(t, replyID, finalRecipient.CircleRecipientID)
 				assert.Equal(t, initialRecipient.SyncAttempts+1, finalRecipient.SyncAttempts)
 				assert.Greater(t, finalRecipient.LastSyncAttemptAt.Unix(), initialRecipient.LastSyncAttemptAt.Unix())
 			},
@@ -285,14 +312,14 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success_assertMem
 
 					tc.assertMemo(t, rw, recipientRequest)
 				}).
-				Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+				Return(echoRecipient("new-circle-recipient-id", "pending")).
 				Once()
 
 			dispatcher := NewCirclePaymentPayoutDispatcher(models, mCircleService, mDistAccountResolver)
 
 			finalRecipient, err := dispatcher.ensureRecipientIsReady(ctx, *tc.receiverWallet)
 			require.NoError(t, err)
-			assert.Equal(t, data.CircleRecipientStatusActive, finalRecipient.Status)
+			assert.Equal(t, data.CircleRecipientStatusPending, finalRecipient.Status)
 			assert.Equal(t, 1, finalRecipient.SyncAttempts)
 			assert.NotEmpty(t, finalRecipient.LastSyncAttemptAt)
 		})
@@ -338,14 +365,14 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success_CircleRec
 			assert.Equal(t, initialMemo, recipientRequest.AddressTag)
 			assert.NotEmpty(t, recipientRequest.AddressTag)
 		}).
-		Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+		Return(echoRecipient("new-circle-recipient-id", "pending")).
 		Once()
 
 	dispatcher := NewCirclePaymentPayoutDispatcher(models, mCircleService, mDistAccountResolver)
 
 	initialRecipient, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
 	require.NoError(t, err)
-	assert.Equal(t, data.CircleRecipientStatusActive, initialRecipient.Status)
+	assert.Equal(t, data.CircleRecipientStatusPending, initialRecipient.Status)
 	assert.Equal(t, 1, initialRecipient.SyncAttempts)
 	assert.NotEmpty(t, initialRecipient.LastSyncAttemptAt)
 
@@ -374,16 +401,214 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_success_CircleRec
 			assert.Equal(t, finalMemo, recipientRequest.AddressTag)
 			assert.NotEmpty(t, recipientRequest.AddressTag)
 		}).
-		Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+		Return(echoRecipient("new-circle-recipient-id-2", "pending")).
 		Once()
 
 	finalRecipient, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
 	require.NoError(t, err)
-	assert.Equal(t, data.CircleRecipientStatusActive, finalRecipient.Status)
-	assert.Equal(t, 2, finalRecipient.SyncAttempts)
+	assert.Equal(t, data.CircleRecipientStatusPending, finalRecipient.Status)
+	assert.Equal(t, 1, finalRecipient.SyncAttempts)
 	assert.NotEmpty(t, finalRecipient.LastSyncAttemptAt)
 	assert.NotEqual(t, initialRecipient.IdempotencyKey, finalRecipient.IdempotencyKey)
 	assert.Equal(t, finalMemo, finalRecipient.StellarMemo)
+}
+
+func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_destinationBinding(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
+	require.NoError(t, err)
+	defer dbConnectionPool.Close()
+
+	ctx := context.Background()
+	models, err := data.NewModels(dbConnectionPool)
+	require.NoError(t, err)
+	require.NoError(t, models.Organizations.Update(ctx, &data.OrganizationUpdate{IsMemoTracingEnabled: utils.Ptr(false)}))
+	disbursement := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, models.Disbursements, &data.Disbursement{})
+
+	setDestination := func(t *testing.T, rw *data.ReceiverWallet, address, memo string) {
+		memoType := schema.MemoTypeID
+		if memo == "" {
+			memoType = ""
+		}
+		require.NoError(t, models.ReceiverWallet.Update(ctx, rw.ID, data.ReceiverWalletUpdate{
+			StellarAddress: address, StellarMemo: &memo, StellarMemoType: &memoType,
+		}, dbConnectionPool))
+		rw.StellarAddress, rw.StellarMemo, rw.StellarMemoType = address, memo, memoType
+	}
+	newWallet := func(t *testing.T) *data.ReceiverWallet {
+		receiver := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{})
+		rw := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, disbursement.Wallet.ID, data.RegisteredReceiversWalletStatus)
+		setDestination(t, rw, keypair.MustRandom().Address(), "1001")
+		return rw
+	}
+	existingRecipient := func(t *testing.T, rw *data.ReceiverWallet, status data.CircleRecipientStatus, attempts int) *data.CircleRecipient {
+		return data.CreateCircleRecipientFixture(t, ctx, dbConnectionPool, data.CircleRecipient{
+			ReceiverWalletID: rw.ID, IdempotencyKey: uuid.NewString(), CircleRecipientID: uuid.NewString(),
+			StellarAddress: rw.StellarAddress, StellarMemo: rw.StellarMemo, Status: status, SyncAttempts: attempts,
+		})
+	}
+	staffRetry := func(t *testing.T, rw *data.ReceiverWallet) {
+		payment := data.CreatePaymentFixture(t, ctx, dbConnectionPool, models.Payment, &data.Payment{
+			ReceiverWallet: rw, Disbursement: disbursement, Asset: *disbursement.Asset, Amount: "1", Status: data.FailedPaymentStatus,
+		})
+		_, retryErr := models.CircleRecipient.ResetRecipientsForRetryIfNeeded(ctx, dbConnectionPool, payment.ID)
+		require.NoError(t, retryErr)
+	}
+	// replay answers PostRecipient like Circle: a new key creates a recipient that answers pending first, a known key
+	// returns that recipient with the given status.
+	replay := func(byKey map[string]circle.Recipient, status string) func(context.Context, circle.RecipientRequest) (*circle.Recipient, error) {
+		return func(_ context.Context, req circle.RecipientRequest) (*circle.Recipient, error) {
+			r, ok := byKey[req.IdempotencyKey]
+			if !ok {
+				now := time.Now().UTC().Format(circleTimeFormat)
+				r = circle.Recipient{
+					ID: uuid.NewString(), Chain: circle.StellarChainCode, Address: req.Address, AddressTag: req.AddressTag,
+					Metadata: req.Metadata, Status: "pending", CreateDate: now, UpdateDate: now,
+				}
+				byKey[req.IdempotencyKey] = r
+				return &r, nil
+			}
+			r.Status = status
+			return &r, nil
+		}
+	}
+	// circleRecipient is the recipient Circle holds for an existing row's key.
+	circleRecipient := func(id, address string) circle.Recipient {
+		now := time.Now().UTC().Format(circleTimeFormat)
+		return circle.Recipient{ID: id, Chain: circle.StellarChainCode, Address: address, AddressTag: "1001", CreateDate: now, UpdateDate: now}
+	}
+	newDispatcher := func(t *testing.T) (*circle.MockService, *CirclePaymentPayoutDispatcher) {
+		mCircleService := circle.NewMockService(t)
+		return mCircleService, NewCirclePaymentPayoutDispatcher(models, mCircleService, mocks.NewMockDistributionAccountResolver(t))
+	}
+
+	t.Run("address corrected before approval: the retry registers the new address under a new key", func(t *testing.T) {
+		rw := newWallet(t)
+		row := existingRecipient(t, rw, data.CircleRecipientStatusPending, maxCircleRecipientCreationAttempts)
+		byKey := map[string]circle.Recipient{row.IdempotencyKey: circleRecipient(row.CircleRecipientID, rw.StellarAddress)}
+		setDestination(t, rw, keypair.MustRandom().Address(), "1001")
+		staffRetry(t, rw)
+		mCircleService, dispatcher := newDispatcher(t)
+		mCircleService.On("PostRecipient", ctx, mock.Anything).Return(replay(byKey, "active")).Once()
+
+		got, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.NotEqual(t, row.IdempotencyKey, got.IdempotencyKey)
+		assert.NotEqual(t, row.CircleRecipientID, got.CircleRecipientID)
+		assert.Equal(t, rw.StellarAddress, got.StellarAddress)
+		assert.Equal(t, data.CircleRecipientStatusPending, got.Status)
+	})
+
+	t.Run("Circle's hold: inactive keeps the key, and the retry gets the recipient once approved", func(t *testing.T) {
+		rw := newWallet(t)
+		row := existingRecipient(t, rw, data.CircleRecipientStatusInactive, 1)
+		byKey := map[string]circle.Recipient{row.IdempotencyKey: circleRecipient(row.CircleRecipientID, rw.StellarAddress)}
+		mCircleService, dispatcher := newDispatcher(t)
+		mCircleService.On("PostRecipient", ctx, mock.Anything).Return(replay(byKey, "inactive")).Once()
+		mCircleService.On("PostRecipient", ctx, mock.Anything).Return(replay(byKey, "active")).Once()
+
+		got, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.Equal(t, row.IdempotencyKey, got.IdempotencyKey)
+		assert.Equal(t, data.CircleRecipientStatusInactive, got.Status)
+
+		staffRetry(t, rw)
+		got, err = dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.Equal(t, row.IdempotencyKey, got.IdempotencyKey)
+		assert.Equal(t, row.CircleRecipientID, got.CircleRecipientID)
+		assert.Equal(t, data.CircleRecipientStatusActive, got.Status)
+	})
+
+	t.Run("unknown status: the attempt counts and the address is already recorded", func(t *testing.T) {
+		rw := newWallet(t)
+		mCircleService, dispatcher := newDispatcher(t)
+		mCircleService.On("PostRecipient", ctx, mock.Anything).Return(echoRecipient(uuid.NewString(), "pending_verification")).Once()
+
+		_, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.ErrorContains(t, err, `unknown recipient status "pending_verification"`)
+		row, err := models.CircleRecipient.GetByReceiverWalletID(ctx, rw.ID)
+		require.NoError(t, err)
+		assert.Equal(t, rw.StellarAddress, row.StellarAddress)
+		assert.Equal(t, 1, row.SyncAttempts)
+		assert.Contains(t, string(row.ResponseBody), "pending_verification")
+	})
+
+	t.Run("reply for another address: nothing is stored and the next attempt uses a new key", func(t *testing.T) {
+		rw := newWallet(t)
+		row := existingRecipient(t, rw, "", 0)
+		byKey := map[string]circle.Recipient{row.IdempotencyKey: circleRecipient(row.CircleRecipientID, keypair.MustRandom().Address())}
+		mCircleService, dispatcher := newDispatcher(t)
+		mCircleService.On("PostRecipient", ctx, mock.Anything).Return(replay(byKey, "active")).Times(3)
+
+		got, err := dispatcher.ensureRecipientIsReadyWithRetry(ctx, *rw, time.Millisecond)
+		require.NoError(t, err)
+		assert.NotEqual(t, row.IdempotencyKey, got.IdempotencyKey)
+		assert.NotEqual(t, row.CircleRecipientID, got.CircleRecipientID)
+		assert.Equal(t, 3, got.SyncAttempts)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		createDate string
+		wantNewKey bool
+	}{
+		{"created 49h ago", time.Now().Add(-49 * time.Hour).UTC().Format(circleTimeFormat), true},
+		{"no createDate", "", false},
+	} {
+		t.Run("approval timeout: "+tc.name, func(t *testing.T) {
+			rw := newWallet(t)
+			row := existingRecipient(t, rw, data.CircleRecipientStatusInactive, 1)
+			held := circleRecipient(row.CircleRecipientID, rw.StellarAddress)
+			held.CreateDate = tc.createDate
+			byKey := map[string]circle.Recipient{row.IdempotencyKey: held}
+			mCircleService, dispatcher := newDispatcher(t)
+			mCircleService.On("PostRecipient", ctx, mock.Anything).Return(replay(byKey, "inactive")).Once()
+
+			_, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
+			after, getErr := models.CircleRecipient.GetByReceiverWalletID(ctx, rw.ID)
+			require.NoError(t, getErr)
+			assert.Equal(t, 2, after.SyncAttempts)
+			if tc.wantNewKey {
+				require.ErrorContains(t, err, "not approved after")
+				assert.NotEqual(t, row.IdempotencyKey, after.IdempotencyKey)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, row.IdempotencyKey, after.IdempotencyKey)
+			}
+		})
+	}
+
+	t.Run("approved at the attempt limit: paid without a request; a memo removal re-registers once", func(t *testing.T) {
+		rw := newWallet(t)
+		row := existingRecipient(t, rw, data.CircleRecipientStatusActive, maxCircleRecipientCreationAttempts)
+		mCircleService, dispatcher := newDispatcher(t)
+
+		got, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.Equal(t, row.CircleRecipientID, got.CircleRecipientID)
+
+		setDestination(t, rw, rw.StellarAddress, "")
+		mCircleService.On("PostRecipient", ctx, mock.Anything).Return(replay(map[string]circle.Recipient{}, "active")).Twice()
+		got, err = dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.NotEqual(t, row.IdempotencyKey, got.IdempotencyKey)
+		assert.Empty(t, got.StellarMemo)
+		assert.Equal(t, data.CircleRecipientStatusPending, got.Status)
+		assert.Equal(t, 1, got.SyncAttempts)
+
+		again, err := dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.Equal(t, got.IdempotencyKey, again.IdempotencyKey)
+		assert.Equal(t, data.CircleRecipientStatusActive, again.Status)
+		assert.Equal(t, 2, again.SyncAttempts)
+
+		// Active now: no further request under that key.
+		again, err = dispatcher.ensureRecipientIsReady(ctx, *rw)
+		require.NoError(t, err)
+		assert.Equal(t, got.IdempotencyKey, again.IdempotencyKey)
+	})
 }
 
 func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_failure(t *testing.T) {
@@ -407,6 +632,8 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_failure(t *testin
 	initialTime := now.Add(-time.Hour)
 	recipientInsertTemplate := data.CircleRecipient{
 		ReceiverWalletID:  receiverWallet.ID,
+		StellarAddress:    receiverWallet.StellarAddress,
+		StellarMemo:       receiverWallet.StellarMemo,
 		CircleRecipientID: "circle-recipient-id",
 		IdempotencyKey:    "idepotency-key",
 		CreatedAt:         initialTime,
@@ -471,7 +698,13 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_failure(t *testin
 				return data.CreateCircleRecipientFixture(t, ctx, dbConnectionPool, recipientInsert)
 			},
 			assertRecipients: func(t *testing.T, initialRecipient, finalRecipient data.CircleRecipient) {
-				assert.Equal(t, initialRecipient, finalRecipient)
+				if failedStatus == data.CircleRecipientStatusDenied || failedStatus == data.CircleRecipientStatusFailed {
+					// new key bound, but nothing sent: the counter still stops a rejected recipient
+					assert.NotEqual(t, initialRecipient.IdempotencyKey, finalRecipient.IdempotencyKey)
+					assert.Equal(t, initialRecipient.SyncAttempts, finalRecipient.SyncAttempts)
+				} else {
+					assert.Equal(t, initialRecipient, finalRecipient)
+				}
 			},
 			wantErrContains: ErrCircleRecipientCreationFailedTooManyTimes.Error(),
 		})
@@ -483,6 +716,12 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_failure(t *testin
 		data.CircleRecipientStatusFailed,
 		"",
 	} {
+		// A kept key gets the existing recipient back; a new key gets a new recipient, pending first.
+		newKey := failedStatus == data.CircleRecipientStatusDenied || failedStatus == data.CircleRecipientStatusFailed
+		replyID, replyStatus := recipientInsertTemplate.CircleRecipientID, data.CircleRecipientStatusActive
+		if newKey {
+			replyID, replyStatus = "new-circle-recipient-id", data.CircleRecipientStatusPending
+		}
 		testCases = append(testCases, TestCase{
 			name: fmt.Sprintf("recover failure if recipient can still retry [status=%s]", failedStatus),
 			populateInitialRecipientFn: func(t *testing.T) *data.CircleRecipient {
@@ -503,19 +742,19 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReady_failure(t *testin
 						assert.Equal(t, receiverWallet.Receiver.PhoneNumber, recipientRequest.Metadata.Nickname)
 						assert.Equal(t, receiverWallet.Receiver.Email, recipientRequest.Metadata.Email)
 					}).
-					Return(&circle.Recipient{ID: "new-circle-recipient-id", Status: "active"}, nil).
+					Return(echoRecipient(replyID, string(replyStatus))).
 					Once()
 			},
 			assertRecipients: func(t *testing.T, initialRecipient, finalRecipient data.CircleRecipient) {
-				if failedStatus == "" {
-					assert.Equal(t, initialRecipient.IdempotencyKey, finalRecipient.IdempotencyKey)
-				} else {
+				if newKey {
 					assert.NotEqual(t, initialRecipient.IdempotencyKey, finalRecipient.IdempotencyKey)
+				} else {
+					assert.Equal(t, initialRecipient.IdempotencyKey, finalRecipient.IdempotencyKey)
 				}
 				assert.Equal(t, initialRecipient.SyncAttempts+1, finalRecipient.SyncAttempts)
 				assert.Greater(t, finalRecipient.LastSyncAttemptAt.Unix(), initialRecipient.LastSyncAttemptAt.Unix())
-				assert.Equal(t, "new-circle-recipient-id", finalRecipient.CircleRecipientID)
-				assert.Equal(t, data.CircleRecipientStatusActive, finalRecipient.Status)
+				assert.Equal(t, replyID, finalRecipient.CircleRecipientID)
+				assert.Equal(t, replyStatus, finalRecipient.Status)
 			},
 		})
 	}
@@ -568,6 +807,8 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReadyWithRetry(t *testi
 	initialTime := now.Add(-time.Hour)
 	recipientInsertTemplate := data.CircleRecipient{
 		ReceiverWalletID:  receiverWallet.ID,
+		StellarAddress:    receiverWallet.StellarAddress,
+		StellarMemo:       receiverWallet.StellarMemo,
 		CircleRecipientID: "circle-recipient-id",
 		IdempotencyKey:    "idepotency-key",
 		CreatedAt:         initialTime,
@@ -630,6 +871,8 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReadyWithRetry(t *testi
 	}
 
 	for _, nonSuccessfulState := range []data.CircleRecipientStatus{data.CircleRecipientStatusInactive, data.CircleRecipientStatusDenied, data.CircleRecipientStatusFailed, data.CircleRecipientStatusPending} {
+		// Denied/failed replace the key after the first reply; the new recipient then stays pending.
+		newKey := nonSuccessfulState == data.CircleRecipientStatusDenied || nonSuccessfulState == data.CircleRecipientStatusFailed
 		testCases = append(testCases, TestCase{
 			name: fmt.Sprintf("tries 5 times [status=%s]", nonSuccessfulState),
 			populateInitialRecipientFn: func(t *testing.T) *data.CircleRecipient {
@@ -639,21 +882,37 @@ func Test_CirclePaymentPayoutDispatcher_ensureRecipientIsReadyWithRetry(t *testi
 				return data.CreateCircleRecipientFixture(t, ctx, dbConnectionPool, recipientInsert)
 			},
 			prepareMocksFn: func(t *testing.T, mCircleService *circle.MockService) {
+				checkRequest := func(args mock.Arguments) {
+					recipientRequest, ok := args.Get(1).(circle.RecipientRequest)
+					require.True(t, ok)
+					assert.Equal(t, receiverWallet.StellarAddress, recipientRequest.Address)
+					assert.Equal(t, circle.StellarChainCode, recipientRequest.Chain)
+					assert.Equal(t, receiverWallet.Receiver.PhoneNumber, recipientRequest.Metadata.Nickname)
+					assert.Equal(t, receiverWallet.Receiver.Email, recipientRequest.Metadata.Email)
+				}
+				first := mCircleService.
+					On("PostRecipient", ctx, mock.Anything).
+					Run(checkRequest).
+					Return(echoRecipient(recipientInsertTemplate.CircleRecipientID, string(nonSuccessfulState)))
+				if !newKey {
+					first.Times(maxCircleRecipientCreationAttempts)
+					return
+				}
+				first.Once()
 				mCircleService.
 					On("PostRecipient", ctx, mock.Anything).
-					Run(func(args mock.Arguments) {
-						recipientRequest, ok := args.Get(1).(circle.RecipientRequest)
-						require.True(t, ok)
-						assert.Equal(t, receiverWallet.StellarAddress, recipientRequest.Address)
-						assert.Equal(t, circle.StellarChainCode, recipientRequest.Chain)
-						assert.Equal(t, receiverWallet.Receiver.PhoneNumber, recipientRequest.Metadata.Nickname)
-						assert.Equal(t, receiverWallet.Receiver.Email, recipientRequest.Metadata.Email)
-					}).
-					Return(&circle.Recipient{ID: "recipient-id", Status: string(nonSuccessfulState)}, nil).
-					Times(maxCircleRecipientCreationAttempts)
+					Run(checkRequest).
+					Return(echoRecipient("recipient-id-2", string(data.CircleRecipientStatusPending))).
+					Times(maxCircleRecipientCreationAttempts - 1)
 			},
 			assertRecipients: func(t *testing.T, initialRecipient, finalRecipient data.CircleRecipient) {
-				assert.Equal(t, nonSuccessfulState, finalRecipient.Status)
+				wantID, wantStatus := recipientInsertTemplate.CircleRecipientID, nonSuccessfulState
+				if newKey {
+					wantID, wantStatus = "recipient-id-2", data.CircleRecipientStatusPending
+					assert.NotEqual(t, initialRecipient.IdempotencyKey, finalRecipient.IdempotencyKey)
+				}
+				assert.Equal(t, wantID, finalRecipient.CircleRecipientID)
+				assert.Equal(t, wantStatus, finalRecipient.Status)
 				assert.Equal(t, initialRecipient.SyncAttempts+maxCircleRecipientCreationAttempts, finalRecipient.SyncAttempts)
 				assert.Greater(t, finalRecipient.LastSyncAttemptAt.Unix(), initialRecipient.LastSyncAttemptAt.Unix())
 			},
@@ -775,8 +1034,9 @@ func Test_CirclePaymentPayoutDispatcher_DispatchPayments(t *testing.T) {
 				m.
 					On("SendPayout", ctx, mock.AnythingOfType("circle.PaymentRequest")).
 					Return(&circle.Payout{
-						ID:     circlePayoutID,
-						Status: circle.TransferStatusPending,
+						ID:          circlePayoutID,
+						Status:      circle.TransferStatusPending,
+						Destination: circle.TransferAccount{Type: circle.TransferAccountTypeAddressBook, ID: circleRecipient.CircleRecipientID},
 						Amount: circle.Balance{
 							Amount:   payment.Amount,
 							Currency: "USD",
@@ -790,6 +1050,7 @@ func Test_CirclePaymentPayoutDispatcher_DispatchPayments(t *testing.T) {
 				payment, assertErr = models.Payment.Get(ctx, payment.ID, sqlExecuter)
 				require.NoError(t, assertErr)
 				assert.Equal(t, data.PendingPaymentStatus, payment.Status)
+				assert.NotContains(t, payment.StatusHistory[len(payment.StatusHistory)-1].StatusMessage, "not the current recipient")
 
 				// Transfer request is still not updated for the main connection pool
 				var transferRequest data.CircleTransferRequest
@@ -804,6 +1065,27 @@ func Test_CirclePaymentPayoutDispatcher_DispatchPayments(t *testing.T) {
 				assert.Equal(t, circlePayoutID, *transferRequest.CirclePayoutID)
 				assert.Equal(t, circleWalletID, *transferRequest.SourceWalletID)
 				assert.Equal(t, data.CircleTransferStatusPending, *transferRequest.Status)
+			},
+		},
+		{
+			name: "🟠 payout returned for another recipient: Circle's status is kept and the history says so",
+			fnSetup: func(t *testing.T, m *circle.MockService, payment *data.Payment, circleRecipient *data.CircleRecipient) {
+				m.
+					On("SendPayout", ctx, mock.AnythingOfType("circle.PaymentRequest")).
+					Return(&circle.Payout{
+						ID:          circlePayoutID,
+						Status:      circle.TransferStatusPending,
+						Destination: circle.TransferAccount{Type: circle.TransferAccountTypeAddressBook, ID: "earlier-recipient-id"},
+					}, nil).
+					Once()
+			},
+			fnAsserts: func(t *testing.T, sqlExecuter db.SQLExecuter, payment *data.Payment) {
+				var assertErr error
+				payment, assertErr = models.Payment.Get(ctx, payment.ID, sqlExecuter)
+				require.NoError(t, assertErr)
+				assert.Equal(t, data.PendingPaymentStatus, payment.Status)
+				assert.Contains(t, payment.StatusHistory[len(payment.StatusHistory)-1].StatusMessage,
+					"Circle returned it for recipient earlier-recipient-id, not the current recipient")
 			},
 		},
 	}
