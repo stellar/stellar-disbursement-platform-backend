@@ -1414,9 +1414,52 @@ func TestSEP10Service_ValidateChallenge_SignerRequirements(t *testing.T) {
 		assert.Nil(t, resp)
 	})
 
-	// A zero-weight master key is the only weight-0 signer that persists: SetOptions deletes an added signer at weight 0.
-	// SEP-10 leaves authenticating below a threshold to the application, and the account itself set that threshold to 0.
-	t.Run("accepts a zero-weight master key on a zero-threshold account", func(t *testing.T) {
+	newSignerKP := keypair.MustRandom()
+	rotatedAccount := func() *horizonclient.MockClient {
+		return createMockHorizonClient(kps.client.Address(), horizon.AccountThresholds{MedThreshold: 0}, []horizon.Signer{
+			{Key: kps.client.Address(), Weight: 0, Type: "ed25519_public_key"},
+			{Key: newSignerKP.Address(), Weight: 1, Type: "ed25519_public_key"},
+		})
+	}
+
+	t.Run("rejects a zero-weight master key on a zero-threshold account", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), false)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
+		resp, err := validateSignedBy(t, service, tx, kps.client)
+		assert.ErrorContains(t, err, "challenge is not signed by any signer of account")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("accepts the new signer of an account whose master key has weight 0", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), false)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
+		resp, err := validateSignedBy(t, service, tx, newSignerKP)
+		require.NoError(t, err)
+		assert.NotEmpty(t, resp.Token)
+	})
+
+	t.Run("rejects a zero-weight master key signing next to the new signer", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), false)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
+		resp, err := validateSignedBy(t, service, tx, kps.client, newSignerKP)
+		assert.ErrorContains(t, err, "unrecognized signature")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("rejects a zero-weight master key with a valid client_domain signature", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), true)
+		service.HTTPClient = createMockHTTPClient(t, kps.clientDomain)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "chaos.cadia.com")
+		resp, err := validateSignedBy(t, service, tx, kps.client, kps.clientDomain)
+		assert.ErrorContains(t, err, "challenge is not signed by any signer of account")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("rejects the zero-weight master key of a locked account", func(t *testing.T) {
 		horizonClient := createMockHorizonClient(kps.client.Address(), horizon.AccountThresholds{MedThreshold: 0}, []horizon.Signer{
 			{Key: kps.client.Address(), Weight: 0, Type: "ed25519_public_key"},
 		})
@@ -1424,8 +1467,8 @@ func TestSEP10Service_ValidateChallenge_SignerRequirements(t *testing.T) {
 
 		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
 		resp, err := validateSignedBy(t, service, tx, kps.client)
-		require.NoError(t, err)
-		assert.NotEmpty(t, resp.Token)
+		assert.ErrorContains(t, err, "challenge is not signed by any signer of account")
+		assert.Nil(t, resp)
 	})
 
 	t.Run("ignores non-ed25519 account signers", func(t *testing.T) {

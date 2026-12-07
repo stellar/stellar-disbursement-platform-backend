@@ -517,7 +517,8 @@ func (s *sep10Service) verifySignaturesWithThreshold(
 	}
 
 	for _, signer := range account.Signers {
-		if signer.Type != ed25519SignerType {
+		// stellar-core leaves a weight-0 master key out of the signer set, even at threshold 0.
+		if signer.Type != ed25519SignerType || signer.Weight <= 0 {
 			continue
 		}
 		signers.account[signer.Key] = int(signer.Weight)
