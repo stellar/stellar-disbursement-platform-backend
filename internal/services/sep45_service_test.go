@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sepauth"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httpclient"
 	httpclientMocks "github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httpclient/mocks"
 	servicesmocks "github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/stellar"
@@ -1125,4 +1126,18 @@ func decodeContractID(contract string) xdr.ContractId {
 	var id xdr.ContractId
 	copy(id[:], raw)
 	return id
+}
+
+func Test_NewSEP45Service_DefaultsToNoKeepAliveClient(t *testing.T) {
+	svc, err := NewSEP45Service(SEP45ServiceOptions{
+		RPCClient:               stellarMocks.NewMockRPCClient(t),
+		JWTManager:              newTestJWTManager(t),
+		NetworkPassphrase:       network.TestNetworkPassphrase,
+		WebAuthVerifyContractID: testWebAuthVerifyContractID,
+		ServerSigningKeypair:    keypair.MustRandom(),
+		BaseURL:                 "https://example.com",
+		NonceStore:              createMockSEP45NonceStore(t),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, httpclient.NoKeepAliveClient(), svc.(*sep45Service).httpClient)
 }
