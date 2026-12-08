@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/avast/retry-go/v4"
-	"github.com/google/uuid"
 	"github.com/stellar/go-stellar-sdk/support/log"
 
 	"github.com/stellar/stellar-disbursement-platform-backend/db"
@@ -28,6 +27,9 @@ const (
 	// initialBackoffDelay is the initial delay for the retry policy when creating a Circle recipient. The retry policy
 	// uses exponential backoff with this value as the starting point.
 	initialBackoffDelay = 100 * time.Millisecond
+	// circleRecipientApprovalTimeout is how long after its creation a Circle recipient may stay pending or inactive
+	// (Circle's 24h new-recipient hold included) before a new one is registered.
+	circleRecipientApprovalTimeout = 48 * time.Hour
 )
 
 type CirclePaymentPayoutDispatcher struct {
@@ -128,7 +130,7 @@ func (c *CirclePaymentPayoutDispatcher) sendPaymentsToCircle(ctx context.Context
 		}
 
 		// 7. Update the payment status based on the transfer status
-		if err = c.updatePaymentStatusForCirclePayout(ctx, sdpDBTx, payout, payment); err != nil {
+		if err = c.updatePaymentStatusForCirclePayout(ctx, sdpDBTx, payout, payment, recipient.CircleRecipientID); err != nil {
 			return fmt.Errorf("updating payment status for Circle transfer: %w", err)
 		}
 	}
@@ -173,14 +175,19 @@ func (c *CirclePaymentPayoutDispatcher) updateCircleTransferRequest(
 	return nil
 }
 
-// updatePaymentStatusForCirclePayout updates the payment status based on the status coming from Circle.
-func (c *CirclePaymentPayoutDispatcher) updatePaymentStatusForCirclePayout(ctx context.Context, sdpDBTx db.DBTransaction, payout *circle.Payout, payment *data.Payment) error {
+// updatePaymentStatusForCirclePayout sets the payment status from Circle's payout. A payout for another recipient than
+// requestedRecipientID was made earlier under the same idempotency key: it is recorded with a note and never resent.
+func (c *CirclePaymentPayoutDispatcher) updatePaymentStatusForCirclePayout(ctx context.Context, sdpDBTx db.DBTransaction, payout *circle.Payout, payment *data.Payment, requestedRecipientID string) error {
 	paymentStatus, err := payout.Status.ToPaymentStatus()
 	if err != nil {
 		return fmt.Errorf("converting CIRCLE payout status to SDP Payment status: %w", err)
 	}
 
 	statusMsg := fmt.Sprintf("Payout ID %s has status=%s in Circle", payout.ID, payout.Status)
+	if payout.Destination.ID != "" && payout.Destination.ID != requestedRecipientID {
+		log.Ctx(ctx).Errorf("Circle returned payout %q for recipient %q instead of %q for payment ID %s", payout.ID, payout.Destination.ID, requestedRecipientID, payment.ID)
+		statusMsg += fmt.Sprintf(". Circle returned it for recipient %s, not the current recipient %s: it was submitted earlier under the same idempotency key and is not sent again", payout.Destination.ID, requestedRecipientID)
+	}
 	err = c.sdpModels.Payment.UpdateStatus(ctx, sdpDBTx, payment.ID, paymentStatus, &statusMsg, payout.TransactionHash)
 	if err != nil {
 		return fmt.Errorf("marking payment as %s: %w", paymentStatus, err)
@@ -204,44 +211,14 @@ func (c *CirclePaymentPayoutDispatcher) getOrCreateRecipient(ctx context.Context
 		return nil, fmt.Errorf("getting Circle recipient: %w", err)
 	}
 
-	// Too many attempts
-	if dataRecipient.SyncAttempts >= maxCircleRecipientCreationAttempts {
-		return nil, ErrCircleRecipientCreationFailedTooManyTimes
-	}
-
 	return dataRecipient, nil
 }
 
-// handleFailedRecipientIfNeeded handles the case when the recipient is in a FAILED or INACTIVE state.
-func (c *CirclePaymentPayoutDispatcher) handleFailedRecipientIfNeeded(ctx context.Context, dataRecipient *data.CircleRecipient) (*data.CircleRecipient, error) {
-	if !dataRecipient.Status.IsCompleted() {
-		return dataRecipient, nil
-	}
-
-	// FAILED, DENIED or INACTIVE -> renovate the idempotency key
-	var err error
-	log.Ctx(ctx).Infof("Renovating idempotency_key for circle_recipient with receiver_wallet_id %q and status %s", dataRecipient.ReceiverWalletID, dataRecipient.Status)
-	dataRecipient, err = c.sdpModels.CircleRecipient.Update(ctx, dataRecipient.ReceiverWalletID, data.CircleRecipientUpdate{
-		IdempotencyKey: uuid.NewString(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("updating Circle recipient's idempotency key: %w", err)
-	}
-
-	return dataRecipient, nil
-}
-
-// submitRecipientToCircle submits the recipient creation request to Circle.
-func (c *CirclePaymentPayoutDispatcher) submitRecipientToCircle(ctx context.Context, receiverWallet data.ReceiverWallet, dataRecipient *data.CircleRecipient) (*data.CircleRecipient, error) {
-	// NULL, PENDING, INACTIVE (with renovated idempotency_key) or FAILED (with renovated idempotency_key) -> (re)submit the recipient creation request
+// submitRecipientToCircle posts the recipient's idempotency key and destination to Circle and records Circle's reply.
+func (c *CirclePaymentPayoutDispatcher) submitRecipientToCircle(ctx context.Context, receiverWallet data.ReceiverWallet, dataRecipient *data.CircleRecipient, memo schema.Memo) (*data.CircleRecipient, error) {
 	nickname := receiverWallet.ID
 	if receiverWallet.Receiver.PhoneNumber != "" {
 		nickname = receiverWallet.Receiver.PhoneNumber
-	}
-
-	memo, err := c.memoResolver.GetMemo(ctx, receiverWallet)
-	if err != nil {
-		return nil, fmt.Errorf("getting memo: %w", err)
 	}
 
 	recipient, err := c.circleService.PostRecipient(ctx, circle.RecipientRequest{
@@ -255,16 +232,13 @@ func (c *CirclePaymentPayoutDispatcher) submitRecipientToCircle(ctx context.Cont
 		},
 	})
 	if err != nil {
-		// Bump the sync_attempt count if the recipient creation failed
-		_, updateErr := c.sdpModels.CircleRecipient.Update(ctx, dataRecipient.ReceiverWalletID, data.CircleRecipientUpdate{
-			SyncAttempts:      dataRecipient.SyncAttempts + 1,
-			LastSyncAttemptAt: time.Now(),
-			ResponseBody:      []byte(fmt.Sprintf(`{"error": "%s"}`, err.Error())),
-		})
-		if updateErr != nil {
-			return nil, fmt.Errorf("updating Circle recipient after postRecipientErr: %w", updateErr)
+		errorBody, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
+		if marshalErr != nil {
+			return nil, fmt.Errorf("marshalling Circle recipient error: %w", marshalErr)
 		}
-
+		if updateErr := c.recordFailedRecipientAttempt(ctx, dataRecipient, errorBody); updateErr != nil {
+			return nil, updateErr
+		}
 		return nil, fmt.Errorf("creating Circle recipient: %w", err)
 	}
 
@@ -273,16 +247,33 @@ func (c *CirclePaymentPayoutDispatcher) submitRecipientToCircle(ctx context.Cont
 		return nil, fmt.Errorf("marshalling Circle recipient: %w", err)
 	}
 
+	// Never store or pay a recipient bound to another destination: retry under a new key.
+	if recipient.Address != receiverWallet.StellarAddress || recipient.AddressTag != memo.Value {
+		log.Ctx(ctx).Errorf("Circle returned recipient %q for another destination than receiver_wallet_id %q, registering a new one", recipient.ID, dataRecipient.ReceiverWalletID)
+		if err = c.replaceRecipientKey(ctx, dataRecipient, receiverWallet.StellarAddress, memo.Value, recipientJSON); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("circle recipient %s does not match the requested destination", recipient.ID)
+	}
+
 	dataRecipientStatus, err := data.ParseRecipientStatus(recipient.Status)
 	if err != nil {
+		if updateErr := c.recordFailedRecipientAttempt(ctx, dataRecipient, recipientJSON); updateErr != nil {
+			return nil, updateErr
+		}
 		return nil, fmt.Errorf("parsing Circle recipient status: %w", err)
 	}
 
+	if recipientApprovalTimedOut(recipient, dataRecipientStatus) {
+		log.Ctx(ctx).Warnf("Circle recipient %q not approved %s after its creation (status %s), registering a new one for receiver_wallet_id %q", recipient.ID, circleRecipientApprovalTimeout, dataRecipientStatus, dataRecipient.ReceiverWalletID)
+		if err = c.replaceRecipientKey(ctx, dataRecipient, receiverWallet.StellarAddress, memo.Value, recipientJSON); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("circle recipient %s not approved after %s", recipient.ID, circleRecipientApprovalTimeout)
+	}
+
 	dataRecipient, err = c.sdpModels.CircleRecipient.Update(ctx, dataRecipient.ReceiverWalletID, data.CircleRecipientUpdate{
-		IdempotencyKey:    dataRecipient.IdempotencyKey,
 		CircleRecipientID: recipient.ID,
-		StellarAddress:    receiverWallet.StellarAddress,
-		StellarMemo:       memo.Value,
 		Status:            dataRecipientStatus,
 		ResponseBody:      recipientJSON,
 		SyncAttempts:      dataRecipient.SyncAttempts + 1,
@@ -295,42 +286,77 @@ func (c *CirclePaymentPayoutDispatcher) submitRecipientToCircle(ctx context.Cont
 	return dataRecipient, nil
 }
 
+// recordFailedRecipientAttempt counts a submission that produced no usable recipient and stores Circle's reply.
+func (c *CirclePaymentPayoutDispatcher) recordFailedRecipientAttempt(ctx context.Context, dataRecipient *data.CircleRecipient, responseBody []byte) error {
+	_, err := c.sdpModels.CircleRecipient.Update(ctx, dataRecipient.ReceiverWalletID, data.CircleRecipientUpdate{
+		SyncAttempts:      dataRecipient.SyncAttempts + 1,
+		LastSyncAttemptAt: time.Now(),
+		ResponseBody:      responseBody,
+	})
+	if err != nil {
+		return fmt.Errorf("updating Circle recipient after a failed attempt: %w", err)
+	}
+	return nil
+}
+
+// replaceRecipientKey records the failed attempt and gives the recipient a new key for the same destination, so the
+// next attempt registers a new Circle recipient.
+func (c *CirclePaymentPayoutDispatcher) replaceRecipientKey(ctx context.Context, dataRecipient *data.CircleRecipient, stellarAddress, stellarMemo string, responseBody []byte) error {
+	if err := c.recordFailedRecipientAttempt(ctx, dataRecipient, responseBody); err != nil {
+		return err
+	}
+	if _, err := c.sdpModels.CircleRecipient.RebindIdempotencyKey(ctx, dataRecipient.ReceiverWalletID, stellarAddress, stellarMemo, false); err != nil {
+		return fmt.Errorf("replacing Circle recipient idempotency key: %w", err)
+	}
+	return nil
+}
+
+// recipientApprovalTimedOut reports whether Circle still has the recipient pending or inactive
+// circleRecipientApprovalTimeout after creating it. A missing or unreadable createDate never counts.
+func recipientApprovalTimedOut(recipient *circle.Recipient, status data.CircleRecipientStatus) bool {
+	if status != data.CircleRecipientStatusPending && status != data.CircleRecipientStatusInactive {
+		return false
+	}
+	createdAt, err := time.Parse(time.RFC3339, recipient.CreateDate)
+	return err == nil && time.Since(createdAt) > circleRecipientApprovalTimeout
+}
+
 // ensureRecipientIsReady ensures that the recipient is ready to receive payments, creating it in the database and in
 // the Circle API if needed.
 func (c *CirclePaymentPayoutDispatcher) ensureRecipientIsReady(ctx context.Context, receiverWallet data.ReceiverWallet) (*data.CircleRecipient, error) {
+	memo, err := c.memoResolver.GetMemo(ctx, receiverWallet)
+	if err != nil {
+		return nil, fmt.Errorf("getting memo: %w", err)
+	}
+
 	dataRecipient, err := c.getOrCreateRecipient(ctx, receiverWallet)
 	if err != nil {
 		return nil, fmt.Errorf("getting or creating Circle recipient: %w", err)
 	}
 
-	if dataRecipient.Status == data.CircleRecipientStatusActive {
-		// SUCCESS
-		var memo schema.Memo
-		memo, err = c.memoResolver.GetMemo(ctx, receiverWallet)
-		if err != nil {
-			return nil, fmt.Errorf("getting memo: %w", err)
-		}
-
-		if memo.Value == dataRecipient.StellarMemo && receiverWallet.StellarAddress == dataRecipient.StellarAddress {
-			return dataRecipient, nil
-		}
-
-		// Memo or Address changed -> Invalidate the recipient
-		log.Ctx(ctx).Warnf("Memo or Address changed for circle_recipient with receiver_wallet_id %q, resetting recipient...", dataRecipient.ReceiverWalletID)
-		_, err = c.sdpModels.CircleRecipient.ResetRecipientsForRetryIfNeeded(ctx, c.sdpModels.DBConnectionPool, dataRecipient.ReceiverWalletID)
-		if err != nil {
-			return nil, fmt.Errorf("resetting Circle recipient due to a memo or address change: %w", err)
-		}
+	// The key is only ever sent with the destination it is bound to.
+	switch {
+	case dataRecipient.StellarAddress == "":
+		// New row, or a row whose destination was never recorded.
+		dataRecipient, err = c.sdpModels.CircleRecipient.RebindIdempotencyKey(ctx, dataRecipient.ReceiverWalletID, receiverWallet.StellarAddress, memo.Value, false)
+	case dataRecipient.StellarAddress != receiverWallet.StellarAddress || dataRecipient.StellarMemo != memo.Value:
+		log.Ctx(ctx).Warnf("Memo or Address changed for circle_recipient with receiver_wallet_id %q, registering a new recipient...", dataRecipient.ReceiverWalletID)
+		dataRecipient, err = c.sdpModels.CircleRecipient.RebindIdempotencyKey(ctx, dataRecipient.ReceiverWalletID, receiverWallet.StellarAddress, memo.Value, true)
+	case dataRecipient.Status == data.CircleRecipientStatusActive:
+		return dataRecipient, nil
+	case dataRecipient.Status == data.CircleRecipientStatusDenied || dataRecipient.Status == data.CircleRecipientStatusFailed:
+		dataRecipient, err = c.sdpModels.CircleRecipient.RebindIdempotencyKey(ctx, dataRecipient.ReceiverWalletID, receiverWallet.StellarAddress, memo.Value, false)
 	}
-
-	// FAILED or INACTIVE
-	dataRecipient, err = c.handleFailedRecipientIfNeeded(ctx, dataRecipient)
 	if err != nil {
-		return nil, fmt.Errorf("handling failed or inactive recipient: %w", err)
+		return nil, fmt.Errorf("rebinding Circle recipient idempotency key: %w", err)
 	}
 
-	// NULL, PENDING, INACTIVE (with renovated idempotency_key) or FAILED (with renovated idempotency_key) -> (re)submit the recipient creation request
-	dataRecipient, err = c.submitRecipientToCircle(ctx, receiverWallet, dataRecipient)
+	// NULL, pending and inactive (Circle's new-recipient hold) resend the same key: Circle replies with the current status.
+	if dataRecipient.SyncAttempts >= maxCircleRecipientCreationAttempts {
+		return nil, ErrCircleRecipientCreationFailedTooManyTimes
+	}
+
+	dataRecipient, err = c.submitRecipientToCircle(ctx, receiverWallet, dataRecipient, memo)
 	if err != nil {
 		return nil, fmt.Errorf("submitting recipient to Circle: %w", err)
 	}

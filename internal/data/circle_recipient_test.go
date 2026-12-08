@@ -161,6 +161,53 @@ func Test_CircleRecipientModel_GetByReceiverWalletID(t *testing.T) {
 	})
 }
 
+func Test_CircleRecipientModel_RebindIdempotencyKey(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
+	require.NoError(t, err)
+	defer dbConnectionPool.Close()
+
+	ctx := context.Background()
+	wallet := CreateWalletFixture(t, ctx, dbConnectionPool, "wallet1", "https://www.wallet.com", "www.wallet.com", "wallet1://")
+	receiver := CreateReceiverFixture(t, ctx, dbConnectionPool, &Receiver{})
+	m := CircleRecipientModel{dbConnectionPool: dbConnectionPool}
+
+	t.Run("returns an error for missing input or an unknown receiver wallet", func(t *testing.T) {
+		_, err := m.RebindIdempotencyKey(ctx, "", "GADDRESS", "", false)
+		require.ErrorContains(t, err, "receiverWalletID is required")
+		_, err = m.RebindIdempotencyKey(ctx, "rw-id", "", "", false)
+		require.ErrorContains(t, err, "stellarAddress is required")
+		_, err = m.RebindIdempotencyKey(ctx, "unknown", "GADDRESS", "", false)
+		require.ErrorIs(t, err, ErrRecordNotFound)
+	})
+
+	for _, resetAttempts := range []bool{true, false} {
+		t.Run(fmt.Sprintf("binds a new key to the destination [resetAttempts=%t]", resetAttempts), func(t *testing.T) {
+			receiverWallet := CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, RegisteredReceiversWalletStatus)
+			defer DeleteAllReceiverWalletsFixtures(t, ctx, dbConnectionPool)
+			defer DeleteAllCircleRecipientsFixtures(t, ctx, dbConnectionPool)
+			old := CreateCircleRecipientFixture(t, ctx, dbConnectionPool, CircleRecipient{
+				ReceiverWalletID: receiverWallet.ID, IdempotencyKey: uuid.NewString(), CircleRecipientID: "old-recipient-id",
+				StellarAddress: "GOLD", StellarMemo: "1001", Status: CircleRecipientStatusActive, SyncAttempts: 3,
+			})
+
+			rebound, err := m.RebindIdempotencyKey(ctx, receiverWallet.ID, "GNEW", "", resetAttempts)
+			require.NoError(t, err)
+			assert.NotEqual(t, old.IdempotencyKey, rebound.IdempotencyKey)
+			assert.Equal(t, "GNEW", rebound.StellarAddress)
+			assert.Empty(t, rebound.StellarMemo)
+			assert.Empty(t, rebound.CircleRecipientID)
+			assert.Empty(t, rebound.Status)
+			if resetAttempts {
+				assert.Zero(t, rebound.SyncAttempts)
+			} else {
+				assert.Equal(t, old.SyncAttempts, rebound.SyncAttempts)
+			}
+		})
+	}
+}
+
 func Test_CircleRecipientModel_ResetRecipientsForRetryIfNeeded(t *testing.T) {
 	dbt := dbtest.Open(t)
 	defer dbt.Close()

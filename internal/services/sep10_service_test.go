@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sepauth"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httpclient"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httpclient/mocks"
 	servicesmocks "github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 )
@@ -1580,4 +1581,10 @@ func TestSEP10Service_ClientDomainVerification(t *testing.T) {
 		require.ErrorAs(t, err, &validationErr)
 		assert.NotContains(t, err.Error(), "SIGNING_KEY not present")
 	})
+}
+
+func TestNewSEP10Service_UsesNoKeepAliveClient(t *testing.T) {
+	svc, err := createSEP10Service(t, newTestKeypairs(), "https://stellar.local:8000", nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, httpclient.NoKeepAliveClient(), svc.HTTPClient)
 }

@@ -34,12 +34,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Reject a changed wallet memo when uploading disbursement instructions. [#1281](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1281)
 - Stop auto-registering embedded wallets while a verified payment is pending. [#1282](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1282)
 - Reconcile distribution account rotation by inner tx hash. [#1286](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1286)
+- Register a new Circle recipient when a receiver's address or memo changes. [#1287](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1287)
+- Limit response header size and connection reuse for client domain lookups. [#1288](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1288)
 
 ### Security and Dependencies
 
 - Fence TSS job writes with the job's lock. [#1258](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1258)
 - Bind the SEP-24 interactive deposit token to the authenticated SEP-10/SEP-45 subject. [#1259](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1259)
 - Ignore RUSTSEC-2026-0620 in contracts cargo audit. [#1283](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1283)
+- Bump serde_json to 1.0.157 in contracts. [#1291](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1291)
 - Ignore weight-0 signers when verifying SEP-10 challenges. [#1292](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1292)
 
 ## [7.1.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.1.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.0.0...7.1.0))

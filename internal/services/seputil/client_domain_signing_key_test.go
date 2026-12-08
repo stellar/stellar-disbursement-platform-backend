@@ -119,6 +119,17 @@ func Test_FetchClientDomainSigningKey(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("bounds the request with stellarTomlFetchTimeout", func(t *testing.T) {
+		httpClient := mocks.NewHTTPClientMock(t)
+		httpClient.On("Do", mock.MatchedBy(func(req *http.Request) bool {
+			deadline, ok := req.Context().Deadline()
+			return ok && time.Until(deadline) > stellarTomlFetchTimeout-time.Second && time.Until(deadline) <= stellarTomlFetchTimeout
+		})).Return(newResponse(200, tomlBody), nil).Once()
+
+		_, err := FetchClientDomainSigningKey(ctx, httpClient, "wallet.example", false)
+		require.NoError(t, err)
+	})
+
 	t.Run("retries over http when allowed", func(t *testing.T) {
 		httpClient := mocks.NewHTTPClientMock(t)
 		httpClient.On("Do", requestTo("https://wallet.example/.well-known/stellar.toml")).Return(nil, errors.New("tls handshake failed")).Once()

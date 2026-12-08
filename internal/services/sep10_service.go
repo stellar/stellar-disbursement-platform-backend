@@ -141,7 +141,7 @@ func NewSEP10Service(
 		AuthTimeout:               DefaultSEP10AuthTimeout,
 		BaseURL:                   baseURL,
 		AllowHTTPRetry:            allowHTTPRetry,
-		HTTPClient:                httpclient.DefaultClient(),
+		HTTPClient:                httpclient.NoKeepAliveClient(),
 		HorizonClient:             horizonClient,
 		ClientAttributionRequired: clientAttributionRequired,
 		nonceStore:                nonceStore,
