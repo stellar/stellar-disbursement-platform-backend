@@ -177,7 +177,7 @@ func (s *DistributionAccountService) completeDefaultRotation(ctx context.Context
 	}
 
 	// 3. Delete the old account
-  var deleteErr error
+	var deleteErr error
 	if err = s.submitterEngine.Delete(ctx, oldAccount); err != nil {
 		deleteErr = fmt.Errorf("the rotation to %q completed, but deleting old account %q from the vault failed: %w. Do not run the command again: that account no longer exists, so its leftover key can be removed by hand", newAccount.Address, oldAccount.Address, err)
 	}

@@ -321,7 +321,7 @@ func Test_DistributionAccountService_rotateDefaultAccount_bridge(t *testing.T) {
 		{
 			name:          "redirects the virtual account even when deleting the old key fails",
 			deleteErr:     errors.New("record not found"),
-			expectedError: "deleting old account: record not found",
+			expectedError: "from the vault failed: record not found",
 		},
 		{
 			name:          "warns when Bridge isn't configured for the command",
