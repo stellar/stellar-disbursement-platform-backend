@@ -222,7 +222,11 @@ func (s *WalletCreationFromSubmitterService) syncEmbeddedWalletWithTransaction(c
 	}
 
 	if transaction.Status == store.TransactionStatusSuccess && embeddedWallet.ReceiverWalletID != "" {
-		if !embeddedWallet.RequiresVerification {
+		requiresVerification, err := s.sdpModels.ReceiverWallet.HasPendingVerification(ctx, sdpDBTx, embeddedWallet.ReceiverWalletID)
+		if err != nil {
+			return fmt.Errorf("checking pending verification for receiver wallet %s: %w", embeddedWallet.ReceiverWalletID, err)
+		}
+		if !requiresVerification {
 			if err := s.autoRegisterEmbeddedWallet(ctx, sdpDBTx, embeddedWallet); err != nil {
 				return fmt.Errorf("auto registering receiver wallet %s: %w", embeddedWallet.ReceiverWalletID, err)
 			}

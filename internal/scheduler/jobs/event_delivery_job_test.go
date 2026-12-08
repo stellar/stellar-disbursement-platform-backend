@@ -358,6 +358,26 @@ func Test_EventDeliveryJob_deliverOpensNewConnection(t *testing.T) {
 	assert.Equal(t, int32(1), receivedB.Load())
 }
 
+// Test_EventDeliveryJob_deliverRejectsOversizedHeaders checks the production webhook client's response header cap.
+func Test_EventDeliveryJob_deliverRejectsOversizedHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for i := range 5000 {
+			w.Header().Set(fmt.Sprintf("X-Test-%d", i), "v")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := newWebhookHTTPClient(eventDeliveryHTTPTimeout)
+	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	job := eventDeliveryJob{httpClient: client}
+
+	err := job.deliver(context.Background(), "http://webhook.example.com/events", "secret", []byte(`{}`))
+	assert.ErrorContains(t, err, "server response headers exceeded")
+}
+
 // Test_EventDeliveryJob_retention proves the outbox stays bounded: delivered events past the
 // retention window are pruned; undelivered events — poisoned included — are never pruned.
 func Test_EventDeliveryJob_retention(t *testing.T) {

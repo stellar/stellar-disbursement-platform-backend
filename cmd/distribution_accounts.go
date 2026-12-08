@@ -19,6 +19,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine/signing"
 	tssSvc "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/services"
+	tssStore "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/store"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/utils"
 	serveadmin "github.com/stellar/stellar-disbursement-platform-backend/stellar-multitenant/pkg/serve"
 	"github.com/stellar/stellar-disbursement-platform-backend/stellar-multitenant/pkg/tenant"
@@ -232,6 +233,7 @@ func (c *DistributionAccountCommand) RotateCommand(cmdService DistAccCmdServiceI
 				maxBaseFee:                 int64(txSubmitterOpts.MaxBaseFee),
 				models:                     models,
 				walletKeyService:           walletKeyService,
+				vault:                      tssStore.NewDBVaultModel(c.TSSDBConnectionPool),
 				walletID:                   walletID,
 				bridgeOnRamp:               bridgeOnRamp,
 			}

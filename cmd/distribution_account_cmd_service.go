@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/shopspring/decimal"
 	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/protocols/horizon/operations"
 	"github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine"
 	tssSvc "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/services"
+	tssStore "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/store"
+	tssUtils "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/utils"
 	"github.com/stellar/stellar-disbursement-platform-backend/pkg/schema"
 	"github.com/stellar/stellar-disbursement-platform-backend/stellar-multitenant/pkg/tenant"
 )
@@ -48,11 +52,18 @@ type DistributionAccountService struct {
 	// (distribution_wallet_keys, per-wallet DEK wrapped by the host KEK). Required to rotate a
 	// non-default wallet; the default wallet's key lives in the legacy vault instead.
 	walletKeyService tssSvc.DistributionWalletKeyServiceInterface
+	// vault holds the default account's keys; a re-run checks it before adopting an account
+	// that an earlier run created.
+	vault tssStore.DBVault
 	// walletID selects which distribution wallet to rotate. Empty means the tenant's default
 	// wallet, i.e. the tenant distribution account.
 	walletID string
 	// bridgeOnRamp redirects the tenant's Bridge virtual account when the default is rotated; nil when Bridge is off.
 	bridgeOnRamp services.BridgeOnRamp
+	// reconcileInterval and reconcileTimeout pace the inner-hash lookup after a submit returns no
+	// verdict; zero means the defaults.
+	reconcileInterval time.Duration
+	reconcileTimeout  time.Duration
 }
 
 // rotateDistributionAccount rotates a distribution account by creating a new account from the old account,
@@ -63,10 +74,8 @@ type DistributionAccountService struct {
 // rotates that wallet instead, minting the replacement keypair into distribution_wallet_keys
 // under its own DEK.
 //
-// In both cases the DB row that names the live account is repointed BEFORE the superseded key is
-// deleted: the inconsistency window opens the moment the merge confirms on-chain, so a failure
-// after that point must leave the DB naming an account whose key still exists. Both writes are
-// idempotent, so a failed run can simply be re-run.
+// The row naming the live account is repointed before the old key is deleted. If a run stops after the merge
+// executed, running the command again completes the rotation.
 func (s *DistributionAccountService) rotateDistributionAccount(ctx context.Context) error {
 	// Every rotation ends by repointing a distribution_wallets row, so fail before anything moves
 	// on-chain if the tenant schema is not reachable.
@@ -126,13 +135,28 @@ func (s *DistributionAccountService) resolveWalletToRotate(ctx context.Context) 
 // account — the tenant row (admin schema) and the default distribution_wallets row (tenant
 // schema) — are repointed before the old key is deleted.
 func (s *DistributionAccountService) rotateDefaultAccount(ctx context.Context, oldAccount schema.TransactionAccount) error {
-	// 1. Create a new Stellar account from the old account
+	// 1. If an earlier run already merged the account, finish that rotation instead of starting a new one
+	merged, found, err := s.findCompletedRotation(ctx, oldAccount, s.holdsVaultKey)
+	if err != nil {
+		return err
+	}
+	if found {
+		return s.completeDefaultRotation(ctx, oldAccount, merged)
+	}
+
+	// 2. Create a new Stellar account from the old account
 	newAccount, err := s.createNewStellarAccountFromAccount(ctx, oldAccount)
 	if err != nil {
 		return fmt.Errorf("creating new account: %w", err)
 	}
 
-	// 2. Update the tenant with the new distribution account
+	return s.completeDefaultRotation(ctx, oldAccount, *newAccount)
+}
+
+// completeDefaultRotation points both rows that name the tenant's account at newAccount, then deletes the
+// old key. It runs only once the migration has executed.
+func (s *DistributionAccountService) completeDefaultRotation(ctx context.Context, oldAccount, newAccount schema.TransactionAccount) error {
+	// 1. Update the tenant with the new distribution account
 	t, err := sdpcontext.GetTenantFromContext(ctx)
 	if err != nil {
 		return fmt.Errorf("couldn't get tenant from context: %w", err)
@@ -143,28 +167,23 @@ func (s *DistributionAccountService) rotateDefaultAccount(ctx context.Context, o
 		DistributionAccountAddress: newAccount.Address,
 	})
 	if err != nil {
-		return fmt.Errorf("updating tenant distribution account: %w", err)
+		return fmt.Errorf("the funds are on %q, but updating the tenant's distribution account failed: %w. Run the command again to finish the rotation", newAccount.Address, err)
 	}
 
-	// 3. Point the default distribution wallet row at the new account too — leaving it on the
-	// merged-away account is the multi-wallet half of this rotation. The tenant row (admin
-	// schema) and distribution_wallets (tenant schema) sit behind two separate pools, so this
-	// cannot be one transaction. The tenant row is written first on purpose: a failure here
-	// leaves the authoritative account resolvable, so re-running the command rotates from the
-	// live account and completes the sync. EnsureDefaultWallet is an idempotent upsert on
-	// WHERE is_default, so the re-run is safe.
-	if err = s.syncDefaultWalletRow(ctx, *newAccount); err != nil {
-		return fmt.Errorf("syncing default distribution wallet: %w", err)
+	// 2. Point the default distribution wallet row at the new account too. If this fails, the tenant row
+	// already names the live account, so a re-run rotates once more from it and syncs this row.
+	if err = s.syncDefaultWalletRow(ctx, newAccount); err != nil {
+		return fmt.Errorf("the funds are on %q and the tenant names it, but syncing the default distribution wallet failed: %w. Run the command again: it rotates once more from %q and syncs both rows", newAccount.Address, err, newAccount.Address)
 	}
 
-	// 4. Delete the old account.
-	var deleteErr error
+	// 3. Delete the old account
+  var deleteErr error
 	if err = s.submitterEngine.Delete(ctx, oldAccount); err != nil {
-		deleteErr = fmt.Errorf("deleting old account: %w", err)
+		deleteErr = fmt.Errorf("the rotation to %q completed, but deleting old account %q from the vault failed: %w. Do not run the command again: that account no longer exists, so its leftover key can be removed by hand", newAccount.Address, oldAccount.Address, err)
 	}
 
-	// 5. Point the Bridge virtual account at the new account.
-	return errors.Join(deleteErr, s.redirectBridgeOnRamp(ctx, *newAccount))
+	// 4. Point the Bridge virtual account at the new account.
+	return errors.Join(deleteErr, s.redirectBridgeOnRamp(ctx, newAccount))
 }
 
 // syncDefaultWalletRow makes the tenant schema's default distribution wallet row mirror the
@@ -221,7 +240,21 @@ func (s *DistributionAccountService) rotateWalletAccount(ctx context.Context, wa
 		Status:  wallet.AccountStatus,
 	}
 
-	// 1. Mint the replacement keypair with its own DEK.
+	// 1. If an earlier run already merged the account, finish that rotation instead of starting a new one.
+	merged, found, err := s.findCompletedRotation(ctx, oldAccount, s.holdsWalletKey)
+	if err != nil {
+		return err
+	}
+	if found {
+		return s.completeWalletRotation(ctx, wallet.ID, oldAccount, merged)
+	}
+
+	// 2. Read the current balances, then mint the replacement keypair with its own DEK. Reading
+	// first means a failed read leaves no key behind.
+	oldAccBalances, err := s.distAccService.GetBalances(ctx, &oldAccount)
+	if err != nil {
+		return fmt.Errorf("creating new account: getting old account balances: %w", err)
+	}
 	log.Ctx(ctx).Infof("🔨 Creating new distribution account for wallet %q from account %q", wallet.ID, oldAccount.Address)
 	kp, err := keypair.Random()
 	if err != nil {
@@ -236,31 +269,142 @@ func (s *DistributionAccountService) rotateWalletAccount(ctx context.Context, wa
 		Status:  wallet.AccountStatus,
 	}
 
-	// 2. Merge the wallet's current account into the new one.
-	if err = s.migrateAccount(ctx, oldAccount, newAccount); err != nil {
-		// The new key is deliberately left in place. The merge may have confirmed on-chain even
-		// though we failed to observe it, in which case the wallet's funds are already on the
-		// new account and deleting its key would destroy them. An unused key row is harmless.
-		log.Ctx(ctx).Errorf("rotation of distribution wallet %q failed after minting key %s; the key was kept in case the merge confirmed on-chain — verify the account before discarding it", wallet.ID, newAccount.Address)
+	// 3. Merge the wallet's current account into the new one.
+	if err = s.migrateAccount(ctx, oldAccount, newAccount, oldAccBalances); err != nil {
+		// Delete the new key only if the transaction cannot have created the new account; otherwise the funds may be on it.
+		if errors.Is(err, errMigrationNotExecuted) || errors.Is(err, errMigrationFailed) {
+			if delErr := s.walletKeyService.DeleteKey(ctx, newAccount.Address); delErr != nil {
+				log.Ctx(ctx).Errorf("Deleting the unused key of new account %q: %v", newAccount.Address, delErr)
+			}
+		} else {
+			log.Ctx(ctx).Warnf("Keeping the key of new account %q for distribution wallet %q: the migration transaction was sent", newAccount.Address, wallet.ID)
+		}
 		return fmt.Errorf("creating new account: %w", err)
 	}
 
-	// 3. Point the wallet row at the new account BEFORE the old key is deleted, so a failure at
-	// step 4 leaves the row naming an account we can still sign for. The write is idempotent.
-	if _, err = s.models.DistributionWallets.SetRotatedAddress(ctx, s.models.DBConnectionPool, wallet.ID, newAccount.Address); err != nil {
-		return fmt.Errorf("pointing distribution wallet %q at rotated account %q: %w", wallet.ID, newAccount.Address, err)
+	return s.completeWalletRotation(ctx, wallet.ID, oldAccount, newAccount)
+}
+
+// completeWalletRotation points the wallet row at newAccount, then deletes the old key. It runs only once the
+// migration has executed.
+func (s *DistributionAccountService) completeWalletRotation(ctx context.Context, walletID string, oldAccount, newAccount schema.TransactionAccount) error {
+	// 1. Point the wallet row at the new account BEFORE the old key is deleted, so a failure at
+	// step 2 leaves the row naming an account we can still sign for. The write is idempotent.
+	if _, err := s.models.DistributionWallets.SetRotatedAddress(ctx, s.models.DBConnectionPool, walletID, newAccount.Address); err != nil {
+		return fmt.Errorf("the funds are on %q, but pointing distribution wallet %q at it failed: %w. Run the command again to finish the rotation", newAccount.Address, walletID, err)
 	}
 
-	// 4. Delete the old account's key.
-	if err = s.walletKeyService.DeleteKey(ctx, oldAccount.Address); err != nil {
-		return fmt.Errorf("deleting old account: %w", err)
+	// 2. Delete the old account's key.
+	if err := s.walletKeyService.DeleteKey(ctx, oldAccount.Address); err != nil {
+		return fmt.Errorf("the rotation of distribution wallet %q to %q completed, but deleting old account %q from distribution_wallet_keys failed: %w. Do not run the command again: that account no longer exists, so its leftover key can be removed by hand", walletID, newAccount.Address, oldAccount.Address, err)
 	}
 
 	return nil
 }
 
+// findCompletedRotation looks for an earlier run that merged the recorded account but never updated the records,
+// and returns the account the funds went to. found is false if the recorded account still exists.
+func (s *DistributionAccountService) findCompletedRotation(ctx context.Context, recorded schema.TransactionAccount, holdsKey func(context.Context, string) error) (schema.TransactionAccount, bool, error) {
+	horizonClient := s.submitterEngine.HorizonClient
+
+	_, err := horizonClient.AccountDetail(horizonclient.AccountRequest{AccountID: recorded.Address})
+	if err == nil {
+		return schema.TransactionAccount{}, false, nil
+	}
+	if !horizonclient.IsNotFoundError(err) {
+		return schema.TransactionAccount{}, false, fmt.Errorf("looking up account %q, nothing was changed: %w", recorded.Address, err)
+	}
+
+	// 1. The merge out of the recorded account names the destination and the transaction.
+	into, txHash, err := findAccountMerge(horizonClient, recorded.Address)
+	if err != nil {
+		return schema.TransactionAccount{}, false, err
+	}
+	if into == "" {
+		return schema.TransactionAccount{}, false, fmt.Errorf("account %q was not found and Horizon has no record of it being merged, so nothing was changed: check the account on a block explorer, it may never have been funded or this Horizon may not have its history", recorded.Address)
+	}
+
+	// 2. The same transaction must have created the destination, as a rotation does. This rules out
+	// adopting an account that already existed, such as another tenant's.
+	txOps, err := horizonClient.Operations(horizonclient.OperationRequest{ForTransaction: txHash, Limit: 200})
+	if err != nil {
+		return schema.TransactionAccount{}, false, fmt.Errorf("reading the operations of transaction %s, nothing was changed: %w", txHash, err)
+	}
+	created := false
+	for _, record := range txOps.Embedded.Records {
+		if op, ok := record.(operations.CreateAccount); ok && op.Funder == recorded.Address && op.Account == into {
+			created = true
+			break
+		}
+	}
+	if !created {
+		return schema.TransactionAccount{}, false, fmt.Errorf("account %q was merged into %q by transaction %s, which did not create %q, so nothing was changed: it was not a rotation by this command", recorded.Address, into, txHash, into)
+	}
+
+	// 3. This SDP must hold the destination's key.
+	if err = holdsKey(ctx, into); err != nil {
+		return schema.TransactionAccount{}, false, fmt.Errorf("account %q was merged into %q by transaction %s, but the key of %q could not be loaded, so nothing was changed: if this SDP never held it, the old account's key may have been used by someone else: %w", recorded.Address, into, txHash, into, err)
+	}
+
+	log.Ctx(ctx).Infof("🔁 Account %q was already merged into %q by transaction %s; completing that rotation", recorded.Address, into, txHash)
+	return schema.TransactionAccount{Address: into, Type: recorded.Type, Status: recorded.Status}, true, nil
+}
+
+const (
+	historyPageLimit = 200
+	maxHistoryPages  = 50
+)
+
+// findAccountMerge reads the account's operations newest first and returns the most recent merge out of it.
+// Empty results mean Horizon has no such merge.
+func findAccountMerge(horizonClient horizonclient.ClientInterface, address string) (into, txHash string, err error) {
+	req := horizonclient.OperationRequest{ForAccount: address, Order: horizonclient.OrderDesc, Limit: historyPageLimit}
+	for range maxHistoryPages {
+		page, pageErr := horizonClient.Operations(req)
+		if horizonclient.IsNotFoundError(pageErr) {
+			return "", "", nil
+		}
+		if pageErr != nil {
+			return "", "", fmt.Errorf("reading the history of account %q, nothing was changed: %w", address, pageErr)
+		}
+		records := page.Embedded.Records
+		for _, record := range records {
+			if op, ok := record.(operations.AccountMerge); ok && op.Account == address {
+				return op.Into, op.TransactionHash, nil
+			}
+		}
+		if len(records) < historyPageLimit {
+			return "", "", nil
+		}
+		req.Cursor = records[len(records)-1].PagingToken()
+	}
+	return "", "", fmt.Errorf("account %q was not found and its latest %d operations on Horizon include no merge out of it, so nothing was changed: check the account on a block explorer", address, historyPageLimit*maxHistoryPages)
+}
+
+func (s *DistributionAccountService) holdsVaultKey(ctx context.Context, address string) error {
+	if s.vault == nil {
+		return errors.New("the vault is not configured")
+	}
+	if _, err := s.vault.Get(ctx, address); err != nil {
+		return fmt.Errorf("getting the vault key: %w", err)
+	}
+	return nil
+}
+
+func (s *DistributionAccountService) holdsWalletKey(ctx context.Context, address string) error {
+	if _, err := s.walletKeyService.GetPrivateKey(ctx, address); err != nil {
+		return fmt.Errorf("getting the wallet key: %w", err)
+	}
+	return nil
+}
+
 func (s *DistributionAccountService) createNewStellarAccountFromAccount(ctx context.Context, oldAccount schema.TransactionAccount) (*schema.TransactionAccount, error) {
-	// 1. Create new account and persist it
+	// 1. Read the old account's balances, then create the new account and persist its key. Reading
+	// first means a failed read leaves no key behind.
+	oldAccBalances, err := s.distAccService.GetBalances(ctx, &oldAccount)
+	if err != nil {
+		return nil, fmt.Errorf("getting old account balances: %w", err)
+	}
 	log.Ctx(ctx).Infof("🔨 Creating new distribution account from account %q", oldAccount.Address)
 	newAccounts, err := s.submitterEngine.BatchInsert(ctx, schema.DistributionAccountStellarDBVault, 1)
 	if err != nil {
@@ -271,7 +415,15 @@ func (s *DistributionAccountService) createNewStellarAccountFromAccount(ctx cont
 	}
 	newAccount := newAccounts[0]
 
-	if err = s.migrateAccount(ctx, oldAccount, newAccount); err != nil {
+	if err = s.migrateAccount(ctx, oldAccount, newAccount, oldAccBalances); err != nil {
+		// Delete the new key only if the transaction cannot have created the new account; otherwise the funds may be on it.
+		if errors.Is(err, errMigrationNotExecuted) || errors.Is(err, errMigrationFailed) {
+			if delErr := s.submitterEngine.Delete(ctx, newAccount); delErr != nil {
+				log.Ctx(ctx).Errorf("Deleting the unused key of new account %q: %v", newAccount.Address, delErr)
+			}
+		} else {
+			log.Ctx(ctx).Warnf("Keeping the key of new account %q: the migration transaction was sent", newAccount.Address)
+		}
 		return nil, err
 	}
 
@@ -281,22 +433,22 @@ func (s *DistributionAccountService) createNewStellarAccountFromAccount(ctx cont
 // migrateAccount funds newAccount out of oldAccount, recreates oldAccount's trustlines and
 // balances on it, and merges oldAccount into it — all in a single Stellar transaction. It is
 // agnostic about where either account's key material is stored.
-func (s *DistributionAccountService) migrateAccount(ctx context.Context, oldAccount, newAccount schema.TransactionAccount) error {
-	// 1. Get old account balances to create trustlines on the new account
-	oldAccBalances, err := s.distAccService.GetBalances(ctx, &oldAccount)
-	if err != nil {
-		return fmt.Errorf("getting old account balances: %w", err)
-	}
-
-	// 2. Build operations to create new account and merge old account
+func (s *DistributionAccountService) migrateAccount(ctx context.Context, oldAccount, newAccount schema.TransactionAccount, oldAccBalances map[data.Asset]decimal.Decimal) error {
+	// 1. Build operations to create new account and merge old account
 	var operations []txnbuild.Operation
 	numberOfTrustlines := len(oldAccBalances) - 1 // Subtract 1 for the native asset
 	operations = append(operations, s.buildCreateAccountOperation(ctx, newAccount, numberOfTrustlines))
 	operations = append(operations, s.buildMergeAccountsOperations(ctx, newAccount, oldAccount, oldAccBalances)...)
 
-	// 3. Build and submit the transaction.
-	if err = s.buildAndSubmitTx(ctx, oldAccount, newAccount, operations); err != nil {
-		return fmt.Errorf("building and signing transaction: %w", err)
+	// 2. Build and sign the transaction. Nothing has been sent if this fails.
+	feeBumpTx, maxLedger, err := s.buildMigrationTx(ctx, oldAccount, newAccount, operations)
+	if err != nil {
+		return fmt.Errorf("%w: building and signing transaction: %w", errMigrationNotExecuted, err)
+	}
+
+	// 3. Submit it and confirm on the ledger whether it executed.
+	if err = s.submitMigrationTx(ctx, feeBumpTx, maxLedger, oldAccount, newAccount); err != nil {
+		return fmt.Errorf("submitting account migration transaction: %w", err)
 	}
 
 	return nil
@@ -366,7 +518,8 @@ func (s *DistributionAccountService) buildMergeAccountsOperations(ctx context.Co
 	return mergeOps
 }
 
-func (s *DistributionAccountService) buildAndSubmitTx(ctx context.Context, oldAccount, newAccount schema.TransactionAccount, ops []txnbuild.Operation) error {
+// buildMigrationTx builds and signs the fee-bumped migration transaction and returns its last valid ledger.
+func (s *DistributionAccountService) buildMigrationTx(ctx context.Context, oldAccount, newAccount schema.TransactionAccount, ops []txnbuild.Operation) (*txnbuild.FeeBumpTransaction, uint32, error) {
 	horizonClient := s.submitterEngine.HorizonClient
 	hostAccount := s.submitterEngine.HostDistributionAccount()
 
@@ -375,13 +528,13 @@ func (s *DistributionAccountService) buildAndSubmitTx(ctx context.Context, oldAc
 		AccountID: oldAccount.Address,
 	})
 	if err != nil {
-		return fmt.Errorf("refreshing old account details: %w", err)
+		return nil, 0, fmt.Errorf("refreshing old account details: %w", err)
 	}
 
 	// 2. Build transaction from operations
 	ledgerBounds, err := s.submitterEngine.LedgerNumberTracker.GetLedgerBounds()
 	if err != nil {
-		return fmt.Errorf("getting ledger bounds: %w", err)
+		return nil, 0, fmt.Errorf("getting ledger bounds: %w", err)
 	}
 	preconditions := txnbuild.Preconditions{
 		LedgerBounds: ledgerBounds,
@@ -397,13 +550,13 @@ func (s *DistributionAccountService) buildAndSubmitTx(ctx context.Context, oldAc
 		},
 	)
 	if err != nil {
-		return fmt.Errorf("creating transaction for operations %w", err)
+		return nil, 0, fmt.Errorf("creating transaction for operations %w", err)
 	}
 
 	// 3. Sign Tx with the old and new accounts
 	transferTx, err = s.submitterEngine.SignStellarTransaction(ctx, transferTx, oldAccount, newAccount)
 	if err != nil {
-		return fmt.Errorf("signing transfer transaction: %w", err)
+		return nil, 0, fmt.Errorf("signing transfer transaction: %w", err)
 	}
 
 	// 4. Create fee bump transaction
@@ -415,25 +568,102 @@ func (s *DistributionAccountService) buildAndSubmitTx(ctx context.Context, oldAc
 		},
 	)
 	if err != nil {
-		return fmt.Errorf("creating fee bump transaction: %w", err)
+		return nil, 0, fmt.Errorf("creating fee bump transaction: %w", err)
 	}
 
 	// 5. Sign the fee bump with host account
 	feeBumpTx, err = s.submitterEngine.SignFeeBumpStellarTransaction(ctx, feeBumpTx, hostAccount)
 	if err != nil {
-		return fmt.Errorf("signing fee bump transaction with host account %s: %w", hostAccount, err)
+		return nil, 0, fmt.Errorf("signing fee bump transaction with host account %s: %w", hostAccount, err)
 	}
 
-	// 6. Submit the fee bumped transaction to the network
-	_, err = horizonClient.SubmitFeeBumpTransactionWithOptions(
+	return feeBumpTx, ledgerBounds.MaxLedger, nil
+}
+
+// errMigrationNotExecuted marks a migration transaction that was never sent, or was refused or failed.
+var errMigrationNotExecuted = errors.New("not executed, so nothing moved")
+
+// errMigrationFailed marks a migration transaction the ledger shows as included but failed.
+var errMigrationFailed = errors.New("included but failed, so nothing moved")
+
+const (
+	defaultReconcileInterval = 6 * time.Second
+	defaultReconcileTimeout  = 2 * time.Minute
+)
+
+// submitMigrationTx returns nil once the migration executed. Its error wraps errMigrationNotExecuted or
+// errMigrationFailed only when the transaction cannot have created the new account.
+func (s *DistributionAccountService) submitMigrationTx(ctx context.Context, feeBumpTx *txnbuild.FeeBumpTransaction, maxLedger uint32, oldAccount, newAccount schema.TransactionAccount) error {
+	innerHash, err := feeBumpTx.InnerTransaction().HashHex(s.submitterEngine.SignerRouter.NetworkPassphrase())
+	if err != nil {
+		return fmt.Errorf("%w: hashing the transaction: %w", errMigrationNotExecuted, err)
+	}
+
+	_, err = s.submitterEngine.HorizonClient.SubmitFeeBumpTransactionWithOptions(
 		feeBumpTx,
 		horizonclient.SubmitTxOpts{SkipMemoRequiredCheck: true},
 	)
 	if err != nil {
-		return fmt.Errorf("submitting account migration transaction: %w", err)
+		hErr := tssUtils.NewHorizonErrorWrapper(err)
+		if !hErr.IsOutcomeUnknown() {
+			return fmt.Errorf("%w: %w", errMigrationNotExecuted, hErr)
+		}
+		// A fee bump can be replaced (CAP-15), so only the inner transaction shows whether the merge executed.
+		log.Ctx(ctx).Warnf("No verdict on account migration transaction %s (%v); checking the ledger", innerHash, hErr)
+		if err = s.reconcileMigrationTx(ctx, innerHash, maxLedger, oldAccount, newAccount); err != nil {
+			return err
+		}
 	}
 
 	log.Ctx(ctx).Infof("🎉 Successfully rotated from account %q to account %q", oldAccount.Address, newAccount.Address)
 
 	return nil
+}
+
+// reconcileMigrationTx looks the inner transaction up until it is found or Horizon has ingested its last valid
+// ledger. It returns nil only if the transaction executed.
+func (s *DistributionAccountService) reconcileMigrationTx(ctx context.Context, innerHash string, maxLedger uint32, oldAccount, newAccount schema.TransactionAccount) error {
+	interval, timeout := s.reconcileInterval, s.reconcileTimeout
+	if interval == 0 {
+		interval = defaultReconcileInterval
+	}
+	if timeout == 0 {
+		timeout = defaultReconcileTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	outcomeUnknown := func(cause error) error {
+		return fmt.Errorf("could not confirm transaction %s (%w), which may have merged %q into %q. "+
+			"Wait a minute, then run the command again: it completes the rotation if the merge executed, or starts a new one if it did not",
+			innerHash, cause, oldAccount.Address, newAccount.Address)
+	}
+
+	for {
+		// Read the ledger first: a 404 is final only if the lookup ran after the last valid ledger was ingested.
+		ledger, ledgerErr := s.submitterEngine.LedgerNumberTracker.GetLedgerNumber()
+		boundPassed := ledgerErr == nil && ledger >= int(maxLedger)
+
+		tx, err := s.submitterEngine.HorizonClient.TransactionDetail(innerHash)
+		switch {
+		case err == nil && tx.Successful:
+			if host := s.submitterEngine.HostDistributionAccount().Address; tx.FeeAccount != host {
+				log.Ctx(ctx).Warnf("Account migration transaction %s executed under a fee bump paid by %s, not the host: the SDP's fee bump was replaced", innerHash, tx.FeeAccount)
+			}
+			return nil
+		case err == nil:
+			return fmt.Errorf("transaction %s was %w: see its result on a block explorer, and run the command again once the cause is fixed", innerHash, errMigrationFailed)
+		case horizonclient.IsNotFoundError(err) && boundPassed:
+			return fmt.Errorf("transaction %s was not included by its last valid ledger %d, so nothing moved: run the command again", innerHash, maxLedger)
+		case !horizonclient.IsNotFoundError(err):
+			log.Ctx(ctx).Warnf("Looking up account migration transaction %s: %v", innerHash, err)
+		}
+
+		if time.Now().After(deadline) {
+			return outcomeUnknown(fmt.Errorf("no answer after %s", timeout))
+		}
+		select {
+		case <-ctx.Done():
+			return outcomeUnknown(ctx.Err())
+		case <-time.After(interval):
+		}
+	}
 }

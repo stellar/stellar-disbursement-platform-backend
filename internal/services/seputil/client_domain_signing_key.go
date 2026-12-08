@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 
@@ -15,6 +16,8 @@ import (
 )
 
 const stellarTomlMaxSize = 100 * 1024
+
+const stellarTomlFetchTimeout = 10 * time.Second
 
 const stellarTomlPath = "/.well-known/stellar.toml"
 
@@ -50,6 +53,9 @@ func FetchClientDomainSigningKey(ctx context.Context, httpClient httpclient.HTTP
 }
 
 func fetchStellarToml(ctx context.Context, httpClient httpclient.HTTPClientInterface, url string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, stellarTomlFetchTimeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
