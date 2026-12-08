@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/support/log"
@@ -37,7 +38,13 @@ var (
 	ErrCannotArchiveLastActiveWallet = errors.New("cannot archive the last active distribution wallet")
 	// ErrCannotPromoteWallet is returned when promoting a wallet that is missing or archived.
 	ErrCannotPromoteWallet = errors.New("only an existing, active wallet can be promoted to default")
+	// ErrBridgeOnRampNotUpdated is returned when promotion cannot point the tenant's Bridge virtual account at the new
+	// default wallet; the promotion is rolled back.
+	ErrBridgeOnRampNotUpdated = errors.New("the Bridge virtual account could not be pointed at the new default wallet")
 )
+
+// bridgeOnRampTimeout bounds the Bridge redirect that runs inside the promotion transaction.
+const bridgeOnRampTimeout = 15 * time.Second
 
 // DistributionWalletManagementServiceInterface manages the lifecycle of a tenant's
 // distribution wallets (the sending accounts); the API layer gates JWTs on Owner and API keys on scope.
@@ -53,11 +60,20 @@ type DistributionWalletManagementServiceInterface interface {
 	RevokeMembership(ctx context.Context, walletID, membershipID, revokedBy string) error
 }
 
+// BridgeOnRamp redirects the tenant's Bridge virtual account. It is declared here because the bridge package imports
+// this one.
+//
+//go:generate mockery --name=BridgeOnRamp --case=underscore --structname=MockBridgeOnRamp --filename=bridge_on_ramp.go
+type BridgeOnRamp interface {
+	RedirectVirtualAccount(ctx context.Context, customerID, virtualAccountID string, to schema.TransactionAccount) error
+}
+
 type DistributionWalletManagementService struct {
 	Models                     *data.Models
 	SubmitterEngine            engine.SubmitterEngine
 	WalletKeyService           tssSvc.DistributionWalletKeyServiceInterface
 	NativeAssetBootstrapAmount int
+	BridgeOnRamp               BridgeOnRamp
 }
 
 var _ DistributionWalletManagementServiceInterface = (*DistributionWalletManagementService)(nil)
@@ -67,6 +83,7 @@ func NewDistributionWalletManagementService(
 	submitterEngine engine.SubmitterEngine,
 	walletKeyService tssSvc.DistributionWalletKeyServiceInterface,
 	nativeAssetBootstrapAmount int,
+	bridgeOnRamp BridgeOnRamp,
 ) (*DistributionWalletManagementService, error) {
 	if models == nil {
 		return nil, fmt.Errorf("models cannot be nil")
@@ -80,6 +97,7 @@ func NewDistributionWalletManagementService(
 		SubmitterEngine:            submitterEngine,
 		WalletKeyService:           walletKeyService,
 		NativeAssetBootstrapAmount: nativeAssetBootstrapAmount,
+		BridgeOnRamp:               bridgeOnRamp,
 	}, nil
 }
 
@@ -279,6 +297,12 @@ func (s *DistributionWalletManagementService) ArchiveWallet(ctx context.Context,
 // which legacy single-wallet resolution reads. All-or-nothing: any failure rolls back both
 // the default pointer and the association reassignment.
 func (s *DistributionWalletManagementService) PromoteToDefault(ctx context.Context, id string, scope []string) (*data.DistributionWallet, error) {
+	// Read before the transaction so the Bridge redirect inside it needs no second pooled connection.
+	bridgeIntegration, err := s.bridgeVirtualAccount(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	promoted, err := db.RunInTransactionWithResult(ctx, s.Models.DBConnectionPool, nil, func(dbTx db.DBTransaction) (*data.DistributionWallet, error) {
 		// Serialize lifecycle mutations so concurrent promotes can't race the single-default
 		// invariant (the DB constraint is the backstop).
@@ -314,6 +338,13 @@ func (s *DistributionWalletManagementService) PromoteToDefault(ctx context.Conte
 			"wallet_id": wallet.ID, "name": wallet.Name,
 		}); eventErr != nil {
 			return nil, fmt.Errorf("writing wallet.promoted_to_default event: %w", eventErr)
+		}
+
+		// Last step, so a Bridge failure rolls back the whole promotion.
+		if bridgeIntegration != nil {
+			if bErr := s.redirectBridgeOnRamp(ctx, bridgeIntegration, wallet); bErr != nil {
+				return nil, bErr
+			}
 		}
 
 		return wallet, nil
@@ -359,6 +390,40 @@ func (s *DistributionWalletManagementService) syncTenantDefaultAccount(ctx conte
 		return fmt.Errorf("reading rows affected: %w", err)
 	}
 
+	return nil
+}
+
+// bridgeVirtualAccount returns the tenant's Bridge integration if it has a virtual account to redirect, or nil.
+func (s *DistributionWalletManagementService) bridgeVirtualAccount(ctx context.Context) (*data.BridgeIntegration, error) {
+	integration, err := s.Models.BridgeIntegration.Get(ctx)
+	if err != nil {
+		if errors.Is(err, data.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("getting Bridge integration: %w", err)
+	}
+	if integration.CustomerID == nil || integration.VirtualAccountID == nil {
+		return nil, nil
+	}
+	if s.BridgeOnRamp == nil {
+		log.Ctx(ctx).Warnf("Bridge integration is disabled, so virtual account %s was not redirected", *integration.VirtualAccountID)
+		return nil, nil
+	}
+	return integration, nil
+}
+
+// redirectBridgeOnRamp points the tenant's Bridge virtual account at the newly promoted default wallet.
+func (s *DistributionWalletManagementService) redirectBridgeOnRamp(ctx context.Context, integration *data.BridgeIntegration, wallet *data.DistributionWallet) error {
+	newDefault := schema.TransactionAccount{Type: wallet.AccountType, Status: wallet.AccountStatus}
+	if wallet.Address != nil {
+		newDefault.Address = *wallet.Address
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, bridgeOnRampTimeout)
+	defer cancel()
+	if err := s.BridgeOnRamp.RedirectVirtualAccount(ctx, *integration.CustomerID, *integration.VirtualAccountID, newDefault); err != nil {
+		return fmt.Errorf("%w: %w", ErrBridgeOnRampNotUpdated, err)
+	}
 	return nil
 }
 

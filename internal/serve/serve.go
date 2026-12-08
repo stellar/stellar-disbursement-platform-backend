@@ -245,7 +245,7 @@ func (opts *ServeOptions) SetupDependencies() error {
 		if bootstrapAmount <= 0 {
 			bootstrapAmount = tenant.MinTenantDistributionAccountAmount
 		}
-		opts.distributionWalletService, err = services.NewDistributionWalletManagementService(opts.Models, opts.SubmitterEngine, walletKeyService, bootstrapAmount)
+		opts.distributionWalletService, err = services.NewDistributionWalletManagementService(opts.Models, opts.SubmitterEngine, walletKeyService, bootstrapAmount, opts.BridgeService)
 		if err != nil {
 			return fmt.Errorf("creating distribution wallet management service: %w", err)
 		}

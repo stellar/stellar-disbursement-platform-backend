@@ -142,6 +142,12 @@ func (h BridgeIntegrationHandler) Patch(w http.ResponseWriter, r *http.Request) 
 	case data.BridgeIntegrationStatusOptedIn:
 		h.optInToBridge(ctx, user, patchRequest, w)
 	case data.BridgeIntegrationStatusReadyForDeposit:
+		// A virtual account already exists, ensure it is pointing at the current default distribution account.
+		integration, getErr := h.Models.BridgeIntegration.Get(ctx)
+		if getErr == nil && integration.CustomerID != nil && integration.VirtualAccountID != nil {
+			h.redirectVirtualAccount(ctx, integration, w)
+			return
+		}
 		h.createVirtualAccount(ctx, user.ID, w)
 	default:
 		httperror.BadRequest(fmt.Sprintf("Invalid status for PATCH request: %s", patchRequest.Status), nil, nil).Render(w)
@@ -308,6 +314,33 @@ func (h BridgeIntegrationHandler) createVirtualAccount(ctx context.Context, user
 
 		// For other errors, treat as internal server error
 		httperror.InternalError(ctx, "Failed to create virtual account", err, nil).Render(w)
+		return
+	}
+
+	httpjson.RenderStatus(w, http.StatusOK, bridgeInfo, httpjson.JSON)
+}
+
+// redirectVirtualAccount points the tenant's existing virtual account at its default distribution account.
+func (h BridgeIntegrationHandler) redirectVirtualAccount(ctx context.Context, integration *data.BridgeIntegration, w http.ResponseWriter) {
+	distributionAccount, err := h.DistributionAccountResolver.DistributionAccountFromContext(ctx)
+	if err != nil {
+		httperror.InternalError(ctx, "Failed to get distribution account", err, nil).Render(w)
+		return
+	}
+
+	err = h.BridgeService.RedirectVirtualAccount(ctx, *integration.CustomerID, *integration.VirtualAccountID, distributionAccount)
+	if err != nil {
+		if errors.Is(err, bridge.ErrBridgeUSDCTrustlineRequired) {
+			httperror.BadRequest("Cannot link the virtual account to the default distribution account: it needs a USDC trustline", err, nil).Render(w)
+			return
+		}
+		httperror.InternalError(ctx, "Failed to link the virtual account to the default distribution account. Please try again.", err, nil).Render(w)
+		return
+	}
+
+	bridgeInfo, err := h.BridgeService.GetBridgeIntegration(ctx)
+	if err != nil {
+		httperror.InternalError(ctx, "Failed to get Bridge integration status", err, nil).Render(w)
 		return
 	}
 

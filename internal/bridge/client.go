@@ -51,6 +51,7 @@ type ClientInterface interface {
 	GetCustomer(ctx context.Context, customerID string) (*CustomerInfo, error)
 	PostVirtualAccount(ctx context.Context, customerID string, request VirtualAccountRequest) (*VirtualAccountInfo, error)
 	GetVirtualAccount(ctx context.Context, customerID, virtualAccountID string) (*VirtualAccountInfo, error)
+	UpdateVirtualAccount(ctx context.Context, customerID, virtualAccountID string, request UpdateVirtualAccountRequest) (*VirtualAccountInfo, error)
 }
 
 // Client provides methods to interact with the Bridge API.
@@ -211,6 +212,46 @@ func (c *Client) GetVirtualAccount(ctx context.Context, customerID, virtualAccou
 	return &vaResponse, nil
 }
 
+// UpdateVirtualAccount updates the destination of a specific virtual account
+func (c *Client) UpdateVirtualAccount(ctx context.Context, customerID, virtualAccountID string, request UpdateVirtualAccountRequest) (*VirtualAccountInfo, error) {
+	if customerID == "" {
+		return nil, fmt.Errorf("customerID is required")
+	}
+
+	if virtualAccountID == "" {
+		return nil, fmt.Errorf("virtualAccountID is required")
+	}
+
+	if err := request.Validate(); err != nil {
+		return nil, fmt.Errorf("validating update virtual account request: %w", err)
+	}
+
+	path := fmt.Sprintf(virtualAccountsPath, customerID)
+	u, err := url.JoinPath(c.baseURL, path, virtualAccountID)
+	if err != nil {
+		return nil, fmt.Errorf("building URL path: %w", err)
+	}
+
+	jsonData, err := json.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling request: %w", err)
+	}
+
+	resp, err := c.makeRequest(ctx, http.MethodPut, u, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return nil, fmt.Errorf("making HTTP request: %w", err)
+	}
+	defer utils.DeferredClose(ctx, resp.Body, "closing response body")
+
+	// Parse successful response
+	var vaResponse VirtualAccountInfo
+	if jsonErr := json.NewDecoder(resp.Body).Decode(&vaResponse); jsonErr != nil {
+		return nil, fmt.Errorf("decoding success response: %w", jsonErr)
+	}
+
+	return &vaResponse, nil
+}
+
 // GetCustomer retrieves customer information by ID
 func (c *Client) GetCustomer(ctx context.Context, customerID string) (*CustomerInfo, error) {
 	if customerID == "" {
@@ -246,6 +287,9 @@ func (c *Client) makeRequest(ctx context.Context, method, url string, body io.Re
 	req.Header.Set("Api-Key", c.apiKey)
 	if method != http.MethodGet {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	// Bridge requires an Idempotency-Key on POST and says not to send one on PUT, PATCH or DELETE.
+	if method == http.MethodPost {
 		req.Header.Set("Idempotency-Key", uuid.New().String())
 	}
 
