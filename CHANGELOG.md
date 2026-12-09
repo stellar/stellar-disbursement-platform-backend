@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [7.2.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.2.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.1.0...7.2.0))
+
 ### Added
 
 - Add embedded wallet verification scenario to e2e tests [#1262](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1262)
@@ -45,6 +47,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Ignore RUSTSEC-2026-0620 in contracts cargo audit. [#1283](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1283)
 - Bump serde_json to 1.0.157 in contracts. [#1291](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1291)
 - Ignore weight-0 signers when verifying SEP-10 challenges. [#1292](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1292)
+- Bump cross-spawn from 7.0.6 to 7.1.2 in /internal/serve/sep24frontend/app. [#1293](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1293)
+- Bump the minor-and-patch group with 5 updates. [#1290](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1290)
+- Bump actions/setup-node from 7.1.0 to 7.2.0 in the all-actions group. [#1289](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1289)
+- Bump i18next from 24.2.2 to 26.3.4 in /internal/serve/sep24frontend/app. [#1279](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1279)
+- Bump the minor-and-patch group across 1 directory with 9 updates. [#1277](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1277)
+- Bump actions/setup-go from 7.0.0 to 7.1.0 in the all-actions group. [#1276](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1276)
+- Bump the npm_and_yarn group across 1 directory with 3 updates. [#1268](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1268)
+- Bump the all-actions group across 1 directory with 2 updates. [#1264](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1264)
+- Bump the minor-and-patch group across 1 directory with 10 updates. [#1257](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1257)
+- Bump the npm_and_yarn group across 1 directory with 2 updates. [#1246](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1246)
 
 ## [7.1.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.1.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.0.0...7.1.0))
 
