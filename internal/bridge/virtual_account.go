@@ -45,6 +45,11 @@ type VirtualAccountRequest struct {
 	Destination VirtualAccountDestination `json:"destination"`
 }
 
+// UpdateVirtualAccountRequest represents the request payload for updating a virtual account
+type UpdateVirtualAccountRequest struct {
+	Destination VirtualAccountDestination `json:"destination"`
+}
+
 // VirtualAccountSource represents the source configuration for a virtual account
 type VirtualAccountSource struct {
 	Currency string `json:"currency"`
@@ -55,13 +60,23 @@ func (r VirtualAccountRequest) Validate() error {
 	if r.Source.Currency == "" {
 		return fmt.Errorf("source currency is required")
 	}
-	if r.Destination.PaymentRail == "" {
+	return r.Destination.Validate()
+}
+
+// Validate validates the update virtual account request
+func (r UpdateVirtualAccountRequest) Validate() error {
+	return r.Destination.Validate()
+}
+
+// Validate validates the virtual account destination
+func (d VirtualAccountDestination) Validate() error {
+	if d.PaymentRail == "" {
 		return fmt.Errorf("destination payment_rail is required")
 	}
-	if r.Destination.Currency == "" {
+	if d.Currency == "" {
 		return fmt.Errorf("destination currency is required")
 	}
-	if r.Destination.Address == "" {
+	if d.Address == "" {
 		return fmt.Errorf("destination address is required")
 	}
 	return nil

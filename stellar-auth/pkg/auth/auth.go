@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/stellar/stellar-disbursement-platform-backend/db"
 )
 
 var ErrInvalidToken = errors.New("invalid token")
@@ -21,7 +19,8 @@ type AuthManager interface {
 	AnyRolesInTokenUser(ctx context.Context, tokenString string, roleNames []string) (bool, error)
 	CreateUser(ctx context.Context, user *User, password string) (*User, error)
 	UpdateUser(ctx context.Context, tokenString, firstName, lastName, email, password string) error
-	ForgotPassword(ctx context.Context, sqlExec db.SQLExecuter, email string) (string, error)
+	ForgotPassword(ctx context.Context, email string) (resetToken, storedEmail string, err error)
+	InvalidateResetToken(ctx context.Context, resetToken string) error
 	ResetPassword(ctx context.Context, tokenString, password string) error
 	UpdatePassword(ctx context.Context, token, currentPassword, newPassword string) error
 	GetUser(ctx context.Context, tokenString string) (*User, error)
@@ -29,10 +28,10 @@ type AuthManager interface {
 	GetUserByID(ctx context.Context, userID string) (*User, error)
 	GetUserID(ctx context.Context, tokenString string) (string, error)
 	GetTenantID(ctx context.Context, tokenString string) (string, error)
-	GetAllUsers(ctx context.Context, tokenString string) ([]User, error)
-	UpdateUserRoles(ctx context.Context, tokenString, userID string, roles []string) error
-	DeactivateUser(ctx context.Context, tokenString, userID string) error
-	ActivateUser(ctx context.Context, tokenString, userID string) error
+	GetAllUsers(ctx context.Context) ([]User, error)
+	UpdateUserRoles(ctx context.Context, userID string, roles []string) error
+	DeactivateUser(ctx context.Context, userID string) error
+	ActivateUser(ctx context.Context, userID string) error
 	ExpirationTimeInMinutes() time.Duration
 	MFADeviceRemembered(ctx context.Context, deviceID, userID string) (bool, error)
 	GetMFACode(ctx context.Context, deviceID, userID string) (string, error)
@@ -185,16 +184,24 @@ func (am *defaultAuthManager) UpdateUser(ctx context.Context, tokenString, first
 }
 
 // ForgotPassword handles the generation of a new password reset token for the user to set a new password.
-func (am *defaultAuthManager) ForgotPassword(ctx context.Context, sqlExec db.SQLExecuter, email string) (string, error) {
-	resetToken, err := am.authenticator.ForgotPassword(ctx, sqlExec, email)
+func (am *defaultAuthManager) ForgotPassword(ctx context.Context, email string) (string, string, error) {
+	resetToken, storedEmail, err := am.authenticator.ForgotPassword(ctx, email)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
-			return "", fmt.Errorf("user not found in auth forgot password: %w", err)
+			return "", "", fmt.Errorf("user not found in auth forgot password: %w", err)
 		}
-		return "", fmt.Errorf("calling authenticator's ForgotPassword: %w", err)
+		return "", "", fmt.Errorf("calling authenticator's ForgotPassword: %w", err)
 	}
 
-	return resetToken, nil
+	return resetToken, storedEmail, nil
+}
+
+// InvalidateResetToken revokes a reset token that could not be delivered.
+func (am *defaultAuthManager) InvalidateResetToken(ctx context.Context, resetToken string) error {
+	if err := am.authenticator.InvalidateResetToken(ctx, resetToken); err != nil {
+		return fmt.Errorf("calling authenticator's InvalidateResetToken: %w", err)
+	}
+	return nil
 }
 
 // ResetPassword sets the user's new password using a valid reset token generated in the ForgotPassword flow.
@@ -243,17 +250,8 @@ func (am *defaultAuthManager) UpdatePassword(ctx context.Context, tokenString, c
 	return nil
 }
 
-func (am *defaultAuthManager) ActivateUser(ctx context.Context, tokenString, userID string) error {
-	isValid, err := am.ValidateToken(ctx, tokenString)
-	if err != nil {
-		return fmt.Errorf("validating token: %w", err)
-	}
-
-	if !isValid {
-		return ErrInvalidToken
-	}
-
-	err = am.authenticator.ActivateUser(ctx, userID)
+func (am *defaultAuthManager) ActivateUser(ctx context.Context, userID string) error {
+	err := am.authenticator.ActivateUser(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("error activating user ID %s: %w", userID, err)
 	}
@@ -261,17 +259,8 @@ func (am *defaultAuthManager) ActivateUser(ctx context.Context, tokenString, use
 	return nil
 }
 
-func (am *defaultAuthManager) DeactivateUser(ctx context.Context, tokenString, userID string) error {
-	isValid, err := am.ValidateToken(ctx, tokenString)
-	if err != nil {
-		return fmt.Errorf("validating token: %w", err)
-	}
-
-	if !isValid {
-		return ErrInvalidToken
-	}
-
-	err = am.authenticator.DeactivateUser(ctx, userID)
+func (am *defaultAuthManager) DeactivateUser(ctx context.Context, userID string) error {
+	err := am.authenticator.DeactivateUser(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("error deactivating user ID %s: %w", userID, err)
 	}
@@ -279,18 +268,9 @@ func (am *defaultAuthManager) DeactivateUser(ctx context.Context, tokenString, u
 	return nil
 }
 
-func (am *defaultAuthManager) UpdateUserRoles(ctx context.Context, tokenString, userID string, roles []string) error {
-	isValid, err := am.ValidateToken(ctx, tokenString)
-	if err != nil {
-		return fmt.Errorf("validating token: %w", err)
-	}
-
-	if !isValid {
-		return ErrInvalidToken
-	}
-
+func (am *defaultAuthManager) UpdateUserRoles(ctx context.Context, userID string, roles []string) error {
 	// TODO: pass all fields of the user
-	err = am.roleManager.UpdateRoles(ctx, &User{ID: userID}, roles)
+	err := am.roleManager.UpdateRoles(ctx, &User{ID: userID}, roles)
 	if err != nil {
 		return fmt.Errorf("error updating user roles: %w", err)
 	}
@@ -298,16 +278,7 @@ func (am *defaultAuthManager) UpdateUserRoles(ctx context.Context, tokenString, 
 	return nil
 }
 
-func (am *defaultAuthManager) GetAllUsers(ctx context.Context, tokenString string) ([]User, error) {
-	isValid, err := am.ValidateToken(ctx, tokenString)
-	if err != nil {
-		return nil, fmt.Errorf("validating token: %w", err)
-	}
-
-	if !isValid {
-		return nil, ErrInvalidToken
-	}
-
+func (am *defaultAuthManager) GetAllUsers(ctx context.Context) ([]User, error) {
 	users, err := am.authenticator.GetAllUsers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("error getting all users: %w", err)

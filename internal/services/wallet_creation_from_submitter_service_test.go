@@ -18,7 +18,6 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	txSubStore "github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/store"
-	"github.com/stellar/stellar-disbursement-platform-backend/internal/utils"
 )
 
 const (
@@ -166,7 +165,7 @@ func Test_WalletCreationFromSubmitterService_SyncBatchTransactions(t *testing.T)
 		require.NoError(t, err)
 
 		// Update transactions states PENDING->PROCESSING:
-		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'orphan_hash_123', status=$1, distribution_account=$2 WHERE id = $3 RETURNING ` + txSubStore.TransactionColumnNames("", "")
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'orphan_hash_123', status=$1, distribution_account=$2, locked_until_ledger_number = 1 WHERE id = $3 RETURNING ` + txSubStore.TransactionColumnNames("", "")
 		err = dbConnectionPool.GetContext(ctx, tx, q, txSubStore.TransactionStatusProcessing, testDistributionAccount, tx.ID)
 		require.NoError(t, err)
 
@@ -197,7 +196,7 @@ func Test_WalletCreationFromSubmitterService_SyncBatchTransactions(t *testing.T)
 		require.NoError(t, err)
 
 		// Update payment transaction to SUCCESS
-		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'payment_hash_123', status=$1, distribution_account=$2 WHERE id = $3 RETURNING ` + txSubStore.TransactionColumnNames("", "")
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'payment_hash_123', status=$1, distribution_account=$2, locked_until_ledger_number = 1 WHERE id = $3 RETURNING ` + txSubStore.TransactionColumnNames("", "")
 		err = dbConnectionPool.GetContext(ctx, paymentTx, q, txSubStore.TransactionStatusProcessing, testDistributionAccount, paymentTx.ID)
 		require.NoError(t, err)
 
@@ -279,199 +278,103 @@ func Test_WalletCreationFromSubmitterService_SyncBatchTransactions(t *testing.T)
 }
 
 func Test_WalletCreationFromSubmitterService_AutoRegistration(t *testing.T) {
-	t.Run("auto registers embedded wallet when verification not required", func(t *testing.T) {
-		dbt := dbtest.Open(t)
-		defer dbt.Close()
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
 
-		dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
-		require.NoError(t, err)
-		defer dbConnectionPool.Close()
+	dbConnectionPool, outerErr := db.OpenDBConnectionPool(dbt.DSN)
+	require.NoError(t, outerErr)
+	defer dbConnectionPool.Close()
 
-		testCtx := setupEmbeddedWalletTestContext(t, dbConnectionPool)
-		ctx := testCtx.ctx
-		service := NewWalletCreationFromSubmitterService(testCtx.sdpModel, dbConnectionPool, testNetworkPassphrase)
+	testCtx := setupEmbeddedWalletTestContext(t, dbConnectionPool)
+	ctx := testCtx.ctx
+	models := testCtx.sdpModel
+	service := NewWalletCreationFromSubmitterService(models, dbConnectionPool, testNetworkPassphrase)
 
-		walletName := fmt.Sprintf("ew-%s", uuid.NewString()[:8])
-		wallet := data.CreateWalletFixture(t, ctx, dbConnectionPool, walletName, "https://embedded.example", walletName+".stellar", "embedded://")
-		data.MakeWalletEmbedded(t, ctx, dbConnectionPool, wallet.ID)
+	wallet := data.CreateWalletFixture(t, ctx, dbConnectionPool, "ew-auto-registration", "https://embedded.example", "ew-auto-registration.stellar", "embedded://")
+	data.MakeWalletEmbedded(t, ctx, dbConnectionPool, wallet.ID)
+	asset := data.CreateAssetFixture(t, ctx, dbConnectionPool, "USDTEST", "GCKGCKZ2PFSCRQXREJMTHAHDMOZQLS2R4V5LZ6VLU53HONH5FI6ACBSX")
 
-		receiver := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{})
-		receiverWallet := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, data.ReadyReceiversWalletStatus)
-
-		walletToken := uuid.NewString()
-		embeddedWallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, walletToken, testWasmHash, "", "", "", data.ProcessingWalletStatus)
-		update := data.EmbeddedWalletUpdate{
-			ReceiverWalletID:     receiverWallet.ID,
-			RequiresVerification: utils.Ptr(false),
-		}
-		require.NoError(t, testCtx.sdpModel.EmbeddedWallets.Update(ctx, dbConnectionPool, embeddedWallet.Token, update))
-
-		transactions := createEmbeddedWalletTSSTxs(t, testCtx, embeddedWallet.Token)
-		prepareEmbeddedWalletTxsForSync(t, testCtx, transactions)
-
-		require.NoError(t, service.SyncBatchTransactions(ctx, len(transactions), testCtx.tenantID))
-
-		updatedEmbeddedWallet, err := testCtx.sdpModel.EmbeddedWallets.GetByToken(ctx, dbConnectionPool, embeddedWallet.Token)
-		require.NoError(t, err)
-		assert.Equal(t, data.SuccessWalletStatus, updatedEmbeddedWallet.WalletStatus)
-		assert.True(t, strkey.IsValidContractAddress(updatedEmbeddedWallet.ContractAddress))
-
-		updatedReceiverWallet, err := testCtx.sdpModel.ReceiverWallet.GetByID(ctx, dbConnectionPool, receiverWallet.ID)
-		require.NoError(t, err)
-		assert.Equal(t, data.RegisteredReceiversWalletStatus, updatedReceiverWallet.Status)
-		require.NotNil(t, updatedReceiverWallet.OTPConfirmedAt)
-		assert.Equal(t, autoRegistrationIdentifier, updatedReceiverWallet.OTPConfirmedWith)
-		assert.Equal(t, updatedEmbeddedWallet.ContractAddress, updatedReceiverWallet.StellarAddress)
+	verified := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, models.Disbursements, &data.Disbursement{
+		Wallet:            wallet,
+		Asset:             asset,
+		VerificationField: data.VerificationTypeDateOfBirth,
 	})
-
-	t.Run("skips auto registration when verification is required", func(t *testing.T) {
-		dbt := dbtest.Open(t)
-		defer dbt.Close()
-
-		dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
-		require.NoError(t, err)
-		defer dbConnectionPool.Close()
-
-		testCtx := setupEmbeddedWalletTestContext(t, dbConnectionPool)
-		ctx := testCtx.ctx
-		service := NewWalletCreationFromSubmitterService(testCtx.sdpModel, dbConnectionPool, testNetworkPassphrase)
-
-		walletName := fmt.Sprintf("ewsep24-%s", uuid.NewString()[:6])
-		wallet := data.CreateWalletFixture(t, ctx, dbConnectionPool, walletName, "https://embedded.example", walletName+".stellar", "embedded://")
-		data.MakeWalletEmbedded(t, ctx, dbConnectionPool, wallet.ID)
-
-		asset := data.CreateAssetFixture(t, ctx, dbConnectionPool, "USDTEST", "GCKGCKZ2PFSCRQXREJMTHAHDMOZQLS2R4V5LZ6VLU53HONH5FI6ACBSX")
-		disbursement := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, testCtx.sdpModel.Disbursements, &data.Disbursement{
-			Wallet:            wallet,
-			Status:            data.ReadyDisbursementStatus,
-			Asset:             asset,
-			VerificationField: data.VerificationTypeDateOfBirth,
-		})
-
-		receiver := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{})
-		receiverWallet := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, data.ReadyReceiversWalletStatus)
-
-		_ = data.CreatePaymentFixture(t, ctx, dbConnectionPool, testCtx.sdpModel.Payment, &data.Payment{
-			Status:         data.ReadyPaymentStatus,
-			Disbursement:   disbursement,
-			Asset:          *asset,
-			ReceiverWallet: receiverWallet,
-			Amount:         "10",
-		})
-
-		walletToken := uuid.NewString()
-		embeddedWallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, walletToken, testWasmHash, "", "", "", data.ProcessingWalletStatus)
-		update := data.EmbeddedWalletUpdate{
-			ReceiverWalletID:     receiverWallet.ID,
-			RequiresVerification: utils.Ptr(true),
-		}
-		require.NoError(t, testCtx.sdpModel.EmbeddedWallets.Update(ctx, dbConnectionPool, embeddedWallet.Token, update))
-
-		transactions := createEmbeddedWalletTSSTxs(t, testCtx, embeddedWallet.Token)
-		prepareEmbeddedWalletTxsForSync(t, testCtx, transactions)
-
-		require.NoError(t, service.SyncBatchTransactions(ctx, len(transactions), testCtx.tenantID))
-
-		updatedEmbeddedWallet, err := testCtx.sdpModel.EmbeddedWallets.GetByToken(ctx, dbConnectionPool, embeddedWallet.Token)
-		require.NoError(t, err)
-		assert.Equal(t, data.SuccessWalletStatus, updatedEmbeddedWallet.WalletStatus)
-		assert.True(t, strkey.IsValidContractAddress(updatedEmbeddedWallet.ContractAddress))
-
-		updatedReceiverWallet, err := testCtx.sdpModel.ReceiverWallet.GetByID(ctx, dbConnectionPool, receiverWallet.ID)
-		require.NoError(t, err)
-		assert.Equal(t, data.ReadyReceiversWalletStatus, updatedReceiverWallet.Status)
-		assert.Nil(t, updatedReceiverWallet.OTPConfirmedAt)
-		assert.Empty(t, updatedReceiverWallet.OTPConfirmedWith)
-		assert.Empty(t, updatedReceiverWallet.StellarAddress)
+	unverified := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, models.Disbursements, &data.Disbursement{
+		Wallet: wallet,
+		Asset:  asset,
 	})
+	// The fixture defaults to DATE_OF_BIRTH; "None" is stored as NULL.
+	_, outerErr = dbConnectionPool.ExecContext(ctx, "UPDATE disbursements SET verification_field = NULL WHERE id = $1", unverified.ID)
+	require.NoError(t, outerErr)
 
-	t.Run("auto registers when previous disbursement requires verification but current does not", func(t *testing.T) {
-		dbt := dbtest.Open(t)
-		defer dbt.Close()
+	type payment struct {
+		disbursement *data.Disbursement // nil for a direct payment
+		status       data.PaymentStatus
+	}
 
-		dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
-		require.NoError(t, err)
-		defer dbConnectionPool.Close()
+	testCases := []struct {
+		name           string
+		payments       []payment
+		wantRegistered bool
+	}{
+		{name: "registers with no payments", wantRegistered: true},
+		{name: "registers with an unverified payment", payments: []payment{{unverified, data.ReadyPaymentStatus}}, wantRegistered: true},
+		{name: "registers with a direct payment", payments: []payment{{nil, data.ReadyPaymentStatus}}, wantRegistered: true},
+		{name: "registers when the verified payment was canceled", payments: []payment{{unverified, data.ReadyPaymentStatus}, {verified, data.CanceledPaymentStatus}}, wantRegistered: true},
+		{name: "stays READY with a verified payment", payments: []payment{{verified, data.ReadyPaymentStatus}}, wantRegistered: false},
+		{name: "stays READY with a direct payment and a verified payment", payments: []payment{{nil, data.ReadyPaymentStatus}, {verified, data.ReadyPaymentStatus}}, wantRegistered: false},
+		{name: "stays READY with an unverified payment and a verified DRAFT payment", payments: []payment{{unverified, data.ReadyPaymentStatus}, {verified, data.DraftPaymentStatus}}, wantRegistered: false},
+		{name: "stays READY with an unverified payment and a verified payment", payments: []payment{{unverified, data.ReadyPaymentStatus}, {verified, data.ReadyPaymentStatus}}, wantRegistered: false},
+		{name: "stays READY with an unverified payment and a verified PAUSED payment", payments: []payment{{unverified, data.ReadyPaymentStatus}, {verified, data.PausedPaymentStatus}}, wantRegistered: false},
+	}
 
-		testCtx := setupEmbeddedWalletTestContext(t, dbConnectionPool)
-		ctx := testCtx.ctx
-		service := NewWalletCreationFromSubmitterService(testCtx.sdpModel, dbConnectionPool, testNetworkPassphrase)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{})
+			receiverWallet := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, data.ReadyReceiversWalletStatus)
+			for _, p := range tc.payments {
+				paymentType := data.PaymentTypeDirect
+				if p.disbursement != nil {
+					paymentType = data.PaymentTypeDisbursement
+				}
+				data.CreatePaymentFixture(t, ctx, dbConnectionPool, models.Payment, &data.Payment{
+					Amount:         "10",
+					Asset:          *asset,
+					Status:         p.status,
+					ReceiverWallet: receiverWallet,
+					Disbursement:   p.disbursement,
+					Type:           paymentType,
+				})
+			}
 
-		wallet := data.CreateWalletFixture(t, ctx, dbConnectionPool, "ew-verification-order", "https://embedded.example", "ew-verification-order.stellar", "embedded://")
-		data.MakeWalletEmbedded(t, ctx, dbConnectionPool, wallet.ID)
+			embeddedWallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, uuid.NewString(), testWasmHash, "", "", "", data.ProcessingWalletStatus)
+			update := data.EmbeddedWalletUpdate{ReceiverWalletID: receiverWallet.ID}
+			require.NoError(t, models.EmbeddedWallets.Update(ctx, dbConnectionPool, embeddedWallet.Token, update))
 
-		receiver := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{})
-		receiverWallet := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, data.ReadyReceiversWalletStatus)
+			transactions := createEmbeddedWalletTSSTxs(t, testCtx, embeddedWallet.Token)
+			prepareEmbeddedWalletTxsForSync(t, testCtx, transactions)
+			require.NoError(t, service.SyncBatchTransactions(ctx, len(transactions), testCtx.tenantID))
 
-		asset := data.CreateAssetFixture(t, ctx, dbConnectionPool, "VER1", "GCKGCKZ2PFSCRQXREJMTHAHDMOZQLS2R4V5LZ6VLU53HONH5FI6ACBSX")
-		disbursementWithVerification := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, testCtx.sdpModel.Disbursements, &data.Disbursement{
-			Wallet:            wallet,
-			Status:            data.ReadyDisbursementStatus,
-			Asset:             asset,
-			VerificationField: data.VerificationTypeDateOfBirth,
+			updatedEmbeddedWallet, err := models.EmbeddedWallets.GetByToken(ctx, dbConnectionPool, embeddedWallet.Token)
+			require.NoError(t, err)
+			assert.Equal(t, data.SuccessWalletStatus, updatedEmbeddedWallet.WalletStatus)
+			assert.True(t, strkey.IsValidContractAddress(updatedEmbeddedWallet.ContractAddress))
+
+			updatedReceiverWallet, err := models.ReceiverWallet.GetByID(ctx, dbConnectionPool, receiverWallet.ID)
+			require.NoError(t, err)
+			if tc.wantRegistered {
+				assert.Equal(t, data.RegisteredReceiversWalletStatus, updatedReceiverWallet.Status)
+				require.NotNil(t, updatedReceiverWallet.OTPConfirmedAt)
+				assert.Equal(t, autoRegistrationIdentifier, updatedReceiverWallet.OTPConfirmedWith)
+				assert.Equal(t, updatedEmbeddedWallet.ContractAddress, updatedReceiverWallet.StellarAddress)
+			} else {
+				assert.Equal(t, data.ReadyReceiversWalletStatus, updatedReceiverWallet.Status)
+				assert.Nil(t, updatedReceiverWallet.OTPConfirmedAt)
+				assert.Empty(t, updatedReceiverWallet.OTPConfirmedWith)
+				assert.Empty(t, updatedReceiverWallet.StellarAddress)
+			}
 		})
-
-		_ = data.CreatePaymentFixture(t, ctx, dbConnectionPool, testCtx.sdpModel.Payment, &data.Payment{
-			ReceiverWallet: receiverWallet,
-			Disbursement:   disbursementWithVerification,
-			Asset:          *asset,
-			Status:         data.ReadyPaymentStatus,
-			Amount:         "25",
-		})
-
-		firstToken := uuid.NewString()
-		embeddedWalletNeedsVerification := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, firstToken, testWasmHash, "", "", "", data.ProcessingWalletStatus)
-		updateNeedsVerification := data.EmbeddedWalletUpdate{
-			ReceiverWalletID:     receiverWallet.ID,
-			RequiresVerification: utils.Ptr(true),
-		}
-		require.NoError(t, testCtx.sdpModel.EmbeddedWallets.Update(ctx, dbConnectionPool, embeddedWalletNeedsVerification.Token, updateNeedsVerification))
-
-		transactions := createEmbeddedWalletTSSTxs(t, testCtx, embeddedWalletNeedsVerification.Token)
-		prepareEmbeddedWalletTxsForSync(t, testCtx, transactions)
-
-		require.NoError(t, service.SyncBatchTransactions(ctx, len(transactions), testCtx.tenantID))
-
-		receiverWalletAfterFirstSync, err := testCtx.sdpModel.ReceiverWallet.GetByID(ctx, dbConnectionPool, receiverWallet.ID)
-		require.NoError(t, err)
-		assert.Equal(t, data.ReadyReceiversWalletStatus, receiverWalletAfterFirstSync.Status)
-
-		disbursementWithoutVerification := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, testCtx.sdpModel.Disbursements, &data.Disbursement{
-			Wallet:            wallet,
-			Status:            data.ReadyDisbursementStatus,
-			Asset:             asset,
-			VerificationField: "",
-		})
-
-		_, err = dbConnectionPool.ExecContext(ctx, "UPDATE disbursements SET verification_field = NULL WHERE id = $1", disbursementWithoutVerification.ID)
-		require.NoError(t, err)
-		disbursementWithoutVerification, err = testCtx.sdpModel.Disbursements.Get(ctx, dbConnectionPool, disbursementWithoutVerification.ID)
-		require.NoError(t, err)
-
-		_ = data.CreatePaymentFixture(t, ctx, dbConnectionPool, testCtx.sdpModel.Payment, &data.Payment{
-			ReceiverWallet: receiverWallet,
-			Disbursement:   disbursementWithoutVerification,
-			Asset:          *asset,
-			Status:         data.ReadyPaymentStatus,
-			Amount:         "50",
-		})
-
-		secondToken := uuid.NewString()
-		embeddedWalletNoVerification := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, secondToken, testWasmHash, "", "", "", data.ProcessingWalletStatus)
-		updateNoVerification := data.EmbeddedWalletUpdate{ReceiverWalletID: receiverWallet.ID}
-		require.NoError(t, testCtx.sdpModel.EmbeddedWallets.Update(ctx, dbConnectionPool, embeddedWalletNoVerification.Token, updateNoVerification))
-
-		transactionsNoVerification := createEmbeddedWalletTSSTxs(t, testCtx, embeddedWalletNoVerification.Token)
-		prepareEmbeddedWalletTxsForSync(t, testCtx, transactionsNoVerification)
-
-		require.NoError(t, service.SyncBatchTransactions(ctx, len(transactionsNoVerification), testCtx.tenantID))
-
-		receiverWalletAfterSecondSync, err := testCtx.sdpModel.ReceiverWallet.GetByID(ctx, dbConnectionPool, receiverWallet.ID)
-		require.NoError(t, err)
-		assert.Equal(t, data.RegisteredReceiversWalletStatus, receiverWalletAfterSecondSync.Status)
-		require.NotNil(t, receiverWalletAfterSecondSync.OTPConfirmedAt)
-		assert.Equal(t, autoRegistrationIdentifier, receiverWalletAfterSecondSync.OTPConfirmedWith)
-	})
+	}
 }
 
 func Test_WalletCreationFromSubmitterService_calculateContractAddress(t *testing.T) {
@@ -555,7 +458,7 @@ func prepareEmbeddedWalletTxsForSync(t *testing.T, testCtx *testContext, transac
 	var err error
 
 	for _, tx := range transactions {
-		q := `UPDATE submitter_transactions SET stellar_transaction_hash = $1, status=$2, distribution_account=$3 WHERE id = $4`
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = $1, status=$2, distribution_account=$3, locked_until_ledger_number = 1 WHERE id = $4`
 		_, err = testCtx.tssModel.DBConnectionPool.ExecContext(testCtx.ctx, q, "test-hash-"+tx.ID, txSubStore.TransactionStatusProcessing, testDistributionAccount, tx.ID)
 		require.NoError(t, err)
 

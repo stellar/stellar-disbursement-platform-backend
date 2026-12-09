@@ -66,9 +66,11 @@ func Test_ReceiverScoping_Reads(t *testing.T) {
 	receiverFromB := mkReceiverPaidFrom("recv-disb-b", walletBID)
 
 	handler := ReceiverHandler{Models: models, DBConnectionPool: dbConnectionPool, AuthManager: authManagerMock}
+	exportHandler := ExportHandler{Models: models, AuthManager: authManagerMock}
 	r := chi.NewRouter()
 	r.Get("/receivers", handler.GetReceivers)
 	r.Get("/receivers/{id}", handler.GetReceiver)
+	r.Get("/exports/receivers", exportHandler.ExportReceivers)
 
 	doAs := func(userID, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -85,6 +87,18 @@ func Test_ReceiverScoping_Reads(t *testing.T) {
 		assert.NotContains(t, rr.Body.String(), receiverFromB.ID)
 
 		rr = doAs(owner.ID, "/receivers")
+		require.Equal(t, http.StatusOK, rr.Code)
+		assert.Contains(t, rr.Body.String(), receiverFromA.ID)
+		assert.Contains(t, rr.Body.String(), receiverFromB.ID)
+	})
+
+	t.Run("export filters to receivers paid from the caller's wallets", func(t *testing.T) {
+		rr := doAs(memberA.ID, "/exports/receivers")
+		require.Equal(t, http.StatusOK, rr.Code)
+		assert.Contains(t, rr.Body.String(), receiverFromA.ID)
+		assert.NotContains(t, rr.Body.String(), receiverFromB.ID)
+
+		rr = doAs(owner.ID, "/exports/receivers")
 		require.Equal(t, http.StatusOK, rr.Code)
 		assert.Contains(t, rr.Body.String(), receiverFromA.ID)
 		assert.Contains(t, rr.Body.String(), receiverFromB.ID)
@@ -169,19 +183,27 @@ func Test_ReceiverScoping_Writes(t *testing.T) {
 		INSERT INTO distribution_wallets (name, distribution_account_type)
 		VALUES ('write-wallet-b', 'DISTRIBUTION_ACCOUNT.STELLAR.DB_VAULT') RETURNING id`))
 
-	memberA := &auth.User{ID: "write-member-a", Email: "a@write.test", Roles: []string{string(data.BusinessUserRole)}}
-	_, err = models.WalletMemberships.Insert(ctx, dbConnectionPool, memberA.ID, walletA.ID, data.BusinessUserRole, nil)
+	// memberA can write on A; viewerA holds only a business membership there, which shows A's receivers
+	// but cannot change them.
+	memberA := &auth.User{ID: "write-member-a", Email: "a@write.test", Roles: []string{string(data.FinancialControllerUserRole)}}
+	_, err = models.WalletMemberships.Insert(ctx, dbConnectionPool, memberA.ID, walletA.ID, data.FinancialControllerUserRole, nil)
+	require.NoError(t, err)
+	viewerA := &auth.User{ID: "write-viewer-a", Email: "v@write.test", Roles: []string{string(data.FinancialControllerUserRole)}}
+	_, err = models.WalletMemberships.Insert(ctx, dbConnectionPool, viewerA.ID, walletA.ID, data.BusinessUserRole, nil)
 	require.NoError(t, err)
 
 	authManagerMock := &auth.AuthManagerMock{}
 	authManagerMock.On("GetUserByID", mock.Anything, memberA.ID).Return(memberA, nil).Maybe()
+	authManagerMock.On("GetUserByID", mock.Anything, viewerA.ID).Return(viewerA, nil).Maybe()
 
 	receiverA := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{SourceWalletID: walletA.ID})
 	receiverB := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{SourceWalletID: walletBID})
 
+	receiverHandler := ReceiverHandler{Models: models, DBConnectionPool: dbConnectionPool, AuthManager: authManagerMock}
 	updateHandler := UpdateReceiverHandler{Models: models, DBConnectionPool: dbConnectionPool, AuthManager: authManagerMock}
 	rwHandler := ReceiverWalletsHandler{Models: models, AuthManager: authManagerMock}
 	r := chi.NewRouter()
+	r.Post("/receivers", receiverHandler.CreateReceiver)
 	r.Patch("/receivers/{id}", updateHandler.UpdateReceiver)
 	r.Patch("/receivers/wallets/{receiver_wallet_id}/status", rwHandler.PatchReceiverWalletStatus)
 	r.Patch("/receivers/wallets/{receiver_wallet_id}", rwHandler.RetryInvitation)
@@ -190,6 +212,18 @@ func Test_ReceiverScoping_Writes(t *testing.T) {
 	patchAs := func(userID, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPatch, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(sdpcontext.SetUserIDInContext(ctx, userID))
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		return rr
+	}
+	created := 0
+	createAs := func(userID, walletID string) *httptest.ResponseRecorder {
+		created++
+		body := fmt.Sprintf(`{"email":"new-%d@write.test","external_id":"new-%d","verifications":[{"type":"DATE_OF_BIRTH","value":"1990-01-01"}]}`, created, created)
+		req := httptest.NewRequest(http.MethodPost, "/receivers", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(XWalletIDHeader, walletID)
 		req = req.WithContext(sdpcontext.SetUserIDInContext(ctx, userID))
 		rr := httptest.NewRecorder()
 		r.ServeHTTP(rr, req)
@@ -256,6 +290,127 @@ func Test_ReceiverScoping_Writes(t *testing.T) {
 			`{"stellar_address":"GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37"}`)
 		assert.Equal(t, http.StatusNotFound, rr.Code, rr.Body.String())
 	})
+
+	t.Run("creating a receiver needs a write role on the account", func(t *testing.T) {
+		rr := createAs(memberA.ID, walletA.ID)
+		assert.Equal(t, http.StatusCreated, rr.Code, rr.Body.String())
+
+		rr = createAs(viewerA.ID, walletA.ID)
+		assert.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+	})
+
+	t.Run("every write role can change a receiver", func(t *testing.T) {
+		for _, role := range []data.UserRole{data.FinancialControllerUserRole, data.InitiatorUserRole} {
+			t.Run(string(role), func(t *testing.T) {
+				user := &auth.User{ID: "write-" + string(role), Email: string(role) + "@write.test", Roles: []string{string(role)}}
+				_, err := models.WalletMemberships.Insert(ctx, dbConnectionPool, user.ID, walletA.ID, role, nil)
+				require.NoError(t, err)
+				authManagerMock.On("GetUserByID", mock.Anything, user.ID).Return(user, nil).Maybe()
+				wallet := data.CreateWalletFixture(t, ctx, dbConnectionPool, string(role)+"-wallet",
+					"https://"+string(role)+".test", string(role)+".test", string(role)+"://")
+				registered := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiverA.ID, wallet.ID, data.RegisteredReceiversWalletStatus)
+
+				rr := createAs(user.ID, walletA.ID)
+				assert.Equal(t, http.StatusCreated, rr.Code, rr.Body.String())
+
+				rr = patchAs(user.ID, fmt.Sprintf("/receivers/%s", receiverA.ID), fmt.Sprintf(`{"email":"%s@edited.test"}`, role))
+				assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+				rr = patchAs(user.ID, fmt.Sprintf("/receivers/wallets/%s/status", registered.ID), `{"status":"READY"}`)
+				assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+				rr = patchAs(user.ID, fmt.Sprintf("/receivers/wallets/%s", registered.ID), "") // now READY, so retry applies
+				assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+				// Not user-managed, so the handler itself refuses the address: the account check let it through.
+				rr = patchAs(user.ID, fmt.Sprintf("/receivers/%s/wallets/%s", receiverA.ID, registered.ID),
+					`{"stellar_address":"GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37"}`)
+				assert.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+			})
+		}
+	})
+
+	// Business is view-only; Approver approves disbursements but does not shape their targets. Either
+	// membership shows the account's receivers and changes none of them, whatever the global role.
+	for _, role := range []data.UserRole{data.BusinessUserRole, data.ApproverUserRole} {
+		t.Run(string(role)+" membership shows a receiver but cannot change it", func(t *testing.T) {
+			viewer := &auth.User{ID: "view-" + string(role), Email: string(role) + "@view.test", Roles: []string{string(data.FinancialControllerUserRole)}}
+			_, err := models.WalletMemberships.Insert(ctx, dbConnectionPool, viewer.ID, walletA.ID, role, nil)
+			require.NoError(t, err)
+			authManagerMock.On("GetUserByID", mock.Anything, viewer.ID).Return(viewer, nil).Maybe()
+
+			wallet := data.CreateWalletFixture(t, ctx, dbConnectionPool, string(role)+"-view-wallet",
+				"https://"+string(role)+".view.test", string(role)+".view.test", string(role)+"-view://")
+			rwA := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiverA.ID, wallet.ID, data.ReadyReceiversWalletStatus)
+			_, execErr := dbConnectionPool.ExecContext(ctx,
+				`UPDATE receiver_wallets SET invitation_sent_at = NOW() WHERE id = $1`, rwA.ID)
+			require.NoError(t, execErr)
+			before, getErr := models.Receiver.Get(ctx, dbConnectionPool, receiverA.ID)
+			require.NoError(t, getErr)
+
+			rr := createAs(viewer.ID, walletA.ID)
+			assert.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+
+			writes := map[string]struct{ path, body string }{
+				"contact":          {fmt.Sprintf("/receivers/%s", receiverA.ID), `{"email":"viewer@write.test"}`},
+				"stellar address":  {fmt.Sprintf("/receivers/%s/wallets/%s", receiverA.ID, rwA.ID), `{"stellar_address":"GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37"}`},
+				"retry invitation": {fmt.Sprintf("/receivers/wallets/%s", rwA.ID), ""},
+				"wallet status":    {fmt.Sprintf("/receivers/wallets/%s/status", rwA.ID), `{"status":"READY"}`},
+			}
+			for name, write := range writes {
+				rr = patchAs(viewer.ID, write.path, write.body)
+				assert.Equalf(t, http.StatusForbidden, rr.Code, "%s: %s", name, rr.Body.String())
+			}
+
+			after, getErr := models.Receiver.Get(ctx, dbConnectionPool, receiverA.ID)
+			require.NoError(t, getErr)
+			assert.Equal(t, before.Email, after.Email)
+			var invitationSentAt *time.Time
+			require.NoError(t, dbConnectionPool.GetContext(ctx, &invitationSentAt,
+				`SELECT invitation_sent_at FROM receiver_wallets WHERE id = $1`, rwA.ID))
+			assert.NotNil(t, invitationSentAt, "the invitation must not have been reset")
+		})
+	}
+
+	// A receiver can belong to several accounts; any one where the caller holds a write role is enough,
+	// and one they can only see through a business membership answers 403, not 404.
+	t.Run("a shared receiver is editable through the account the caller can write on", func(t *testing.T) {
+		shared := &auth.User{ID: "write-shared", Email: "s@write.test", Roles: []string{string(data.FinancialControllerUserRole)}}
+		_, err := models.WalletMemberships.Insert(ctx, dbConnectionPool, shared.ID, walletA.ID, data.FinancialControllerUserRole, nil)
+		require.NoError(t, err)
+		_, err = models.WalletMemberships.Insert(ctx, dbConnectionPool, shared.ID, walletBID, data.BusinessUserRole, nil)
+		require.NoError(t, err)
+		authManagerMock.On("GetUserByID", mock.Anything, shared.ID).Return(shared, nil).Maybe()
+
+		receiverAB := data.CreateReceiverFixture(t, ctx, dbConnectionPool, &data.Receiver{SourceWalletID: walletBID})
+		d := data.CreateDisbursementFixture(t, ctx, dbConnectionPool, models.Disbursements, &data.Disbursement{
+			Name: "write-shared-from-a", SourceWalletID: walletA.ID, Status: data.StartedDisbursementStatus,
+		})
+		rw := data.CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiverAB.ID, d.Wallet.ID, data.ReadyReceiversWalletStatus)
+		data.CreatePaymentFixture(t, ctx, dbConnectionPool, models.Payment, &data.Payment{
+			ReceiverWallet: rw, Disbursement: d, Asset: *d.Asset, Amount: "3", Status: data.DraftPaymentStatus,
+		})
+
+		rr := patchAs(shared.ID, fmt.Sprintf("/receivers/%s", receiverAB.ID), `{"email":"shared@write.test"}`)
+		assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		rr = patchAs(shared.ID, fmt.Sprintf("/receivers/%s", receiverB.ID), `{"email":"shared@write.test"}`)
+		assert.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+	})
+}
+
+// Test_ReceiverWrites_RoleDeclarations pins the two role lists that together decide who may change
+// receivers: the route group in serve.go (global role) and the account check in each handler
+// (membership role). Approver is on neither; it keeps read access through GetBusinessOperationRoles.
+func Test_ReceiverWrites_RoleDeclarations(t *testing.T) {
+	routeRoles := parseRouteRoles(t, "../serve.go")
+	for _, handler := range []string{"CreateReceiver", "UpdateReceiver", "PatchReceiverWallet", "RetryInvitation", "PatchReceiverWalletStatus"} {
+		assert.ElementsMatchf(t, []data.UserRole{data.OwnerUserRole, data.FinancialControllerUserRole, data.InitiatorUserRole},
+			routeRoles[handler], "route roles for %s", handler)
+	}
+
+	gateRoles := parseWalletGateRoles(t, "receiver_handler.go")
+	assert.ElementsMatch(t, []data.UserRole{data.FinancialControllerUserRole, data.InitiatorUserRole}, gateRoles["CreateReceiver"])
 }
 
 // Test_ReceiverScoping_Stats pins the payment counters to the caller's accounts. The counters and

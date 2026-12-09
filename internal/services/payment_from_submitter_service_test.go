@@ -205,6 +205,20 @@ func Test_PaymentFromSubmitterService_SyncBatchTransactions(t *testing.T) {
 		require.ErrorContainsf(t, err, "stellar transaction id is required", "error: %s", err.Error())
 	})
 
+	t.Run("syncs an ERROR transaction without a hash as FAILED", func(t *testing.T) {
+		prepareTxsForSync(t, testCtx, transactions)
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = NULL, status = 'ERROR', status_message = 'rejected before submission' WHERE id = $1`
+		_, err := dbConnectionPool.ExecContext(ctx, q, transactions[0].ID)
+		require.NoError(t, err)
+
+		err = monitorService.SyncBatchTransactions(ctx, len(transactions), testCtx.tenantID)
+		require.NoError(t, err)
+
+		payment, err := testCtx.sdpModel.Payment.Get(ctx, transactions[0].ExternalID, dbConnectionPool)
+		require.NoError(t, err)
+		assert.Equal(t, data.FailedPaymentStatus, payment.Status)
+	})
+
 	t.Run("payment is not pending", func(t *testing.T) {
 		prepareTxsForSync(t, testCtx, transactions)
 		updatePaymentStatus(t, testCtx, payment1.ID, data.SuccessPaymentStatus)
@@ -235,7 +249,7 @@ func Test_PaymentFromSubmitterService_SyncBatchTransactions(t *testing.T) {
 		require.NoError(t, err)
 
 		// Update transactions states PENDING->PROCESSING:
-		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'dummy_hash_123', status=$1 WHERE id = $2 RETURNING ` + txSubStore.TransactionColumnNames("", "")
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'dummy_hash_123', status=$1, locked_until_ledger_number = 1 WHERE id = $2 RETURNING ` + txSubStore.TransactionColumnNames("", "")
 		err = dbConnectionPool.GetContext(ctx, tx, q, txSubStore.TransactionStatusProcessing, tx.ID)
 		require.NoError(t, err)
 
@@ -266,7 +280,7 @@ func Test_PaymentFromSubmitterService_SyncBatchTransactions(t *testing.T) {
 		require.NoError(t, err)
 
 		// Update wallet transaction to SUCCESS
-		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'wallet_hash_123', status=$1 WHERE id = $2 RETURNING ` + txSubStore.TransactionColumnNames("", "")
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = 'wallet_hash_123', status=$1, locked_until_ledger_number = 1 WHERE id = $2 RETURNING ` + txSubStore.TransactionColumnNames("", "")
 		err = dbConnectionPool.GetContext(ctx, walletTx, q, txSubStore.TransactionStatusProcessing, walletTx.ID)
 		require.NoError(t, err)
 
@@ -366,7 +380,7 @@ func prepareTxsForSync(t *testing.T, testCtx *testContext, transactions []*txSub
 	const testDistributionAccount = "GDOSPKDCGMYZTPHXPFAZSSVIHNKBPEGQXQVEWEJ4JXMKYZNXEVCFGMC2"
 
 	for _, tx := range transactions {
-		q := `UPDATE submitter_transactions SET stellar_transaction_hash = $1, status=$2, distribution_account = $3 WHERE id = $4`
+		q := `UPDATE submitter_transactions SET stellar_transaction_hash = $1, status=$2, distribution_account = $3, locked_until_ledger_number = 1 WHERE id = $4`
 		_, err = testCtx.tssModel.DBConnectionPool.ExecContext(testCtx.ctx, q, "test-hash-"+tx.ID, txSubStore.TransactionStatusProcessing, testDistributionAccount, tx.ID)
 		require.NoError(t, err)
 

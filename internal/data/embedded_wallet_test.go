@@ -13,7 +13,6 @@ import (
 
 	"github.com/stellar/stellar-disbursement-platform-backend/db"
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
-	"github.com/stellar/stellar-disbursement-platform-backend/internal/utils"
 )
 
 func Test_EmbeddedWalletColumnNames(t *testing.T) {
@@ -30,7 +29,6 @@ func Test_EmbeddedWalletColumnNames(t *testing.T) {
 				"created_at",
 				"updated_at",
 				"wallet_status",
-				"requires_verification",
 				`COALESCE(wasm_hash, '') AS "wasm_hash"`,
 				`COALESCE(contract_address, '') AS "contract_address"`,
 				`COALESCE(credential_id, '') AS "credential_id"`,
@@ -46,7 +44,6 @@ func Test_EmbeddedWalletColumnNames(t *testing.T) {
 				"ew.created_at",
 				"ew.updated_at",
 				"ew.wallet_status",
-				"ew.requires_verification",
 				`COALESCE(ew.wasm_hash, '') AS "wasm_hash"`,
 				`COALESCE(ew.contract_address, '') AS "contract_address"`,
 				`COALESCE(ew.credential_id, '') AS "credential_id"`,
@@ -62,7 +59,6 @@ func Test_EmbeddedWalletColumnNames(t *testing.T) {
 				`ew.created_at AS "embedded_wallets.created_at"`,
 				`ew.updated_at AS "embedded_wallets.updated_at"`,
 				`ew.wallet_status AS "embedded_wallets.wallet_status"`,
-				`ew.requires_verification AS "embedded_wallets.requires_verification"`,
 				`COALESCE(ew.wasm_hash, '') AS "embedded_wallets.wasm_hash"`,
 				`COALESCE(ew.contract_address, '') AS "embedded_wallets.contract_address"`,
 				`COALESCE(ew.credential_id, '') AS "embedded_wallets.credential_id"`,
@@ -115,7 +111,6 @@ func Test_EmbeddedWalletModel_GetByToken(t *testing.T) {
 		assert.Equal(t, expectedContractAddress, wallet.ContractAddress)
 		assert.Equal(t, PendingWalletStatus, wallet.WalletStatus)
 		assert.Equal(t, "", wallet.ReceiverWalletID)
-		assert.False(t, wallet.RequiresVerification)
 		assert.NotNil(t, wallet.CreatedAt)
 		assert.NotNil(t, wallet.UpdatedAt)
 	})
@@ -347,21 +342,6 @@ func Test_EmbeddedWalletModel_Update(t *testing.T) {
 		assert.True(t, updatedWallet.UpdatedAt.After(*updatedWallet.CreatedAt))
 	})
 
-	t.Run("successfully toggles requires verification flag", func(t *testing.T) {
-		contractAddress := randomContractAddress(t)
-		createdWallet := CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "hash3", contractAddress, "", "", PendingWalletStatus)
-		update := EmbeddedWalletUpdate{
-			RequiresVerification: utils.Ptr(true),
-		}
-
-		err := embeddedWalletModel.Update(ctx, dbConnectionPool, createdWallet.Token, update)
-		require.NoError(t, err)
-
-		updatedWallet, getErr := embeddedWalletModel.GetByToken(ctx, dbConnectionPool, createdWallet.Token)
-		require.NoError(t, getErr)
-		assert.True(t, updatedWallet.RequiresVerification)
-	})
-
 	t.Run("returns error when updating to duplicate credential_id", func(t *testing.T) {
 		duplicateCredentialID := "duplicate-credential-id"
 
@@ -528,6 +508,34 @@ func Test_EmbeddedWalletModel_GetByReceiverWalletIDAndStatuses(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.Equal(t, newerWallet.Token, result.Token)
+	})
+}
+
+func Test_EmbeddedWalletModel_GetByContractAddress(t *testing.T) {
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+
+	dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
+	require.NoError(t, err)
+	defer dbConnectionPool.Close()
+
+	ctx := context.Background()
+	embeddedWalletModel := EmbeddedWalletModel{dbConnectionPool: dbConnectionPool}
+	defer DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+	contractAddress := "CBGTG3VGUMVDZE6O4CRZ2LBCFP7O5XY2VQQQU7AVXLVDQHZLVQFRMHKX"
+	embedded := CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "token-1", "hash", contractAddress, "cred-id", "pub", SuccessWalletStatus)
+
+	t.Run("success", func(t *testing.T) {
+		wallet, err := embeddedWalletModel.GetByContractAddress(ctx, dbConnectionPool, contractAddress)
+		require.NoError(t, err)
+		assert.Equal(t, embedded.Token, wallet.Token)
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		wallet, err := embeddedWalletModel.GetByContractAddress(ctx, dbConnectionPool, "CDZMG22Z66UUW3Q7X7XZV3CNPAQWT7DAVBBFZTCTRAESJ5AZAVOMHFXC")
+		assert.ErrorIs(t, err, ErrRecordNotFound)
+		assert.Nil(t, wallet)
 	})
 }
 

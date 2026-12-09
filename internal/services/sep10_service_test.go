@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sepauth"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httpclient"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httpclient/mocks"
 	servicesmocks "github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 )
@@ -63,8 +64,8 @@ func createMockHorizonClient(accountID string, thresholds horizon.AccountThresho
 func createMockHTTPClient(t *testing.T, clientDomainKP *keypair.Full) *mocks.HTTPClientMock {
 	mockClient := mocks.NewHTTPClientMock(t)
 	mockClient.
-		On("Get", mock.AnythingOfType("string")).
-		Return(func(_ string) *http.Response {
+		On("Do", mock.AnythingOfType("*http.Request")).
+		Return(func(_ *http.Request) *http.Response {
 			return &http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader("SIGNING_KEY = \"" + clientDomainKP.Address() + "\"\n")),
@@ -1099,7 +1100,7 @@ func TestSEP10Service_SignatureValidation(t *testing.T) {
 
 	t.Run("valid signatures but wrong client domain account", func(t *testing.T) {
 		mockClient := mocks.NewHTTPClientMock(t)
-		mockClient.On("Get", mock.AnythingOfType("string")).Return(&http.Response{
+		mockClient.On("Do", mock.AnythingOfType("*http.Request")).Return(&http.Response{
 			StatusCode: 200,
 			Body:       io.NopCloser(strings.NewReader("SIGNING_KEY = \"" + wrongKP.Address() + "\"\n")),
 		}, nil)
@@ -1414,9 +1415,52 @@ func TestSEP10Service_ValidateChallenge_SignerRequirements(t *testing.T) {
 		assert.Nil(t, resp)
 	})
 
-	// A zero-weight master key is the only weight-0 signer that persists: SetOptions deletes an added signer at weight 0.
-	// SEP-10 leaves authenticating below a threshold to the application, and the account itself set that threshold to 0.
-	t.Run("accepts a zero-weight master key on a zero-threshold account", func(t *testing.T) {
+	newSignerKP := keypair.MustRandom()
+	rotatedAccount := func() *horizonclient.MockClient {
+		return createMockHorizonClient(kps.client.Address(), horizon.AccountThresholds{MedThreshold: 0}, []horizon.Signer{
+			{Key: kps.client.Address(), Weight: 0, Type: "ed25519_public_key"},
+			{Key: newSignerKP.Address(), Weight: 1, Type: "ed25519_public_key"},
+		})
+	}
+
+	t.Run("rejects a zero-weight master key on a zero-threshold account", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), false)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
+		resp, err := validateSignedBy(t, service, tx, kps.client)
+		assert.ErrorContains(t, err, "challenge is not signed by any signer of account")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("accepts the new signer of an account whose master key has weight 0", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), false)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
+		resp, err := validateSignedBy(t, service, tx, newSignerKP)
+		require.NoError(t, err)
+		assert.NotEmpty(t, resp.Token)
+	})
+
+	t.Run("rejects a zero-weight master key signing next to the new signer", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), false)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
+		resp, err := validateSignedBy(t, service, tx, kps.client, newSignerKP)
+		assert.ErrorContains(t, err, "unrecognized signature")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("rejects a zero-weight master key with a valid client_domain signature", func(t *testing.T) {
+		service := createSEP10ServiceWithHorizon(t, kps, rotatedAccount(), true)
+		service.HTTPClient = createMockHTTPClient(t, kps.clientDomain)
+
+		tx := createChallengeTxFor(t, service, kps.client.Address(), "chaos.cadia.com")
+		resp, err := validateSignedBy(t, service, tx, kps.client, kps.clientDomain)
+		assert.ErrorContains(t, err, "challenge is not signed by any signer of account")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("rejects the zero-weight master key of a locked account", func(t *testing.T) {
 		horizonClient := createMockHorizonClient(kps.client.Address(), horizon.AccountThresholds{MedThreshold: 0}, []horizon.Signer{
 			{Key: kps.client.Address(), Weight: 0, Type: "ed25519_public_key"},
 		})
@@ -1424,8 +1468,8 @@ func TestSEP10Service_ValidateChallenge_SignerRequirements(t *testing.T) {
 
 		tx := createChallengeTxFor(t, service, kps.client.Address(), "")
 		resp, err := validateSignedBy(t, service, tx, kps.client)
-		require.NoError(t, err)
-		assert.NotEmpty(t, resp.Token)
+		assert.ErrorContains(t, err, "challenge is not signed by any signer of account")
+		assert.Nil(t, resp)
 	})
 
 	t.Run("ignores non-ed25519 account signers", func(t *testing.T) {
@@ -1449,8 +1493,8 @@ func createRotatingMockHTTPClient(t *testing.T, firstKP, thenKP *keypair.Full) *
 
 	fetches := 0
 	mockClient.
-		On("Get", mock.AnythingOfType("string")).
-		Return(func(_ string) *http.Response {
+		On("Do", mock.AnythingOfType("*http.Request")).
+		Return(func(_ *http.Request) *http.Response {
 			fetches++
 			kp := firstKP
 			if fetches > 1 {
@@ -1502,7 +1546,7 @@ func TestSEP10Service_ClientDomainVerification(t *testing.T) {
 
 		mockClient := mocks.NewHTTPClientMock(t)
 		mockClient.
-			On("Get", mock.AnythingOfType("string")).
+			On("Do", mock.AnythingOfType("*http.Request")).
 			Return(&http.Response{
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader("SIGNING_KEY = \"" + kps.clientDomain.Address() + "\"\n")),
@@ -1521,8 +1565,8 @@ func TestSEP10Service_ClientDomainVerification(t *testing.T) {
 
 		mockClient := mocks.NewHTTPClientMock(t)
 		mockClient.
-			On("Get", mock.AnythingOfType("string")).
-			Return(func(_ string) *http.Response {
+			On("Do", mock.AnythingOfType("*http.Request")).
+			Return(func(_ *http.Request) *http.Response {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}
 			}, nil)
 		service.HTTPClient = mockClient
@@ -1537,4 +1581,10 @@ func TestSEP10Service_ClientDomainVerification(t *testing.T) {
 		require.ErrorAs(t, err, &validationErr)
 		assert.NotContains(t, err.Error(), "SIGNING_KEY not present")
 	})
+}
+
+func TestNewSEP10Service_UsesNoKeepAliveClient(t *testing.T) {
+	svc, err := createSEP10Service(t, newTestKeypairs(), "https://stellar.local:8000", nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, httpclient.NoKeepAliveClient(), svc.HTTPClient)
 }

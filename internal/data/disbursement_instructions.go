@@ -63,6 +63,7 @@ func NewDisbursementInstructionModel(dbConnectionPool db.DBConnectionPool) *Disb
 var (
 	ErrReceiverVerificationMismatch  = errors.New("receiver verification mismatch")
 	ErrReceiverWalletAddressMismatch = errors.New("receiver wallet address mismatch")
+	ErrReceiverWalletMemoMismatch    = errors.New("receiver wallet memo mismatch")
 )
 
 type DisbursementInstructionsOpts struct {
@@ -152,7 +153,12 @@ func (di DisbursementInstructionModel) registerSuppliedWallets(ctx context.Conte
 	}
 
 	// Mark receiver wallets as registered
-	for _, instruction := range instructions {
+	for i, instruction := range instructions {
+		lineNumber := i + 2 // +1 for header row, +1 for 0-index
+		contact, err := instruction.Contact()
+		if err != nil {
+			return fmt.Errorf("resolving contact information for instruction with ID %s: %w", instruction.ID, err)
+		}
 		receiver := findReceiverByInstruction(receiversByIDMap, instruction)
 		if receiver == nil {
 			return fmt.Errorf("receiver not found for instruction with ID %s", instruction.ID)
@@ -164,10 +170,19 @@ func (di DisbursementInstructionModel) registerSuppliedWallets(ctx context.Conte
 		receiverWallet := receiverWalletsByIDMap[receiverWalletID]
 
 		if receiverWallet.StellarAddress != "" && receiverWallet.StellarAddress != instruction.WalletAddress {
-			return fmt.Errorf("%w: receiver wallet address mismatch for receiver with ID %s", ErrReceiverWalletAddressMismatch, receiver.ID)
+			return fmt.Errorf("%w: line %d - wallet address for %s differs from the registered wallet", ErrReceiverWalletAddressMismatch, lineNumber, contact)
+		}
+
+		_, memoType, err := schema.ParseMemo(instruction.WalletAddressMemo)
+		if err != nil {
+			return fmt.Errorf("parsing memo %s: %w", instruction.WalletAddressMemo, err)
 		}
 
 		if slices.Contains([]ReceiversWalletStatus{RegisteredReceiversWalletStatus, FlaggedReceiversWalletStatus}, receiverWallet.Status) {
+			// Type only counts with a memo
+			if receiverWallet.StellarMemo != instruction.WalletAddressMemo || (instruction.WalletAddressMemo != "" && receiverWallet.StellarMemoType != memoType) {
+				return fmt.Errorf("%w: line %d - wallet memo for %s differs from the registered wallet", ErrReceiverWalletMemoMismatch, lineNumber, contact)
+			}
 			log.Ctx(ctx).Infof("receiver wallet with ID %s is %s, skipping registration", receiverWallet.ID, receiverWallet.Status)
 			continue
 		}
@@ -177,10 +192,6 @@ func (di DisbursementInstructionModel) registerSuppliedWallets(ctx context.Conte
 			StellarAddress: instruction.WalletAddress,
 		}
 		if instruction.WalletAddressMemo != "" {
-			_, memoType, err := schema.ParseMemo(instruction.WalletAddressMemo)
-			if err != nil {
-				return fmt.Errorf("parsing memo %s: %w", instruction.WalletAddressMemo, err)
-			}
 			receiverWalletUpdate.StellarMemo = &instruction.WalletAddressMemo
 			receiverWalletUpdate.StellarMemoType = &memoType
 		}

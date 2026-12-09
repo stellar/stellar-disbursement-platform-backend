@@ -3,13 +3,23 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/veraison/go-cose"
@@ -18,6 +28,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/testutils"
 	"github.com/stellar/stellar-disbursement-platform-backend/pkg/schema"
 )
 
@@ -26,6 +37,82 @@ func newTestSessionCache(t *testing.T, dbConnectionPool db.DBConnectionPool) Ses
 	cache, err := NewSessionCache(dbConnectionPool, 5*time.Minute)
 	require.NoError(t, err)
 	return cache
+}
+
+const (
+	authenticatorFlagUP        byte = 0x01 // user present only: fails the required user verification
+	authenticatorFlagsUPUV     byte = 0x05 // user present, user verified: a device-bound passkey
+	authenticatorFlagsUPUVBEBS byte = 0x1D // + backup eligible, backed up: a synced passkey
+	authenticatorFlagAT        byte = 0x40 // attested credential data present (registration only)
+)
+
+// softwarePasskey signs WebAuthn assertions with a P-256 key, standing in for a browser authenticator.
+type softwarePasskey struct {
+	key          *ecdsa.PrivateKey
+	credentialID string
+}
+
+func newSoftwarePasskey(t *testing.T) *softwarePasskey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	rawID := make([]byte, 16)
+	_, err = rand.Read(rawID)
+	require.NoError(t, err)
+	return &softwarePasskey{key: key, credentialID: base64.RawURLEncoding.EncodeToString(rawID)}
+}
+
+func (p *softwarePasskey) publicKeyHex(t *testing.T) string {
+	t.Helper()
+	ecdhKey, err := p.key.PublicKey.ECDH()
+	require.NoError(t, err)
+	return hex.EncodeToString(ecdhKey.Bytes())
+}
+
+// attestationRequest builds the registration/finish body for a challenge: a "none" attestation carrying this
+// passkey's credential ID and public key, as the browser would for origin http://localhost:3000 (RP ID "localhost").
+func (p *softwarePasskey) attestationRequest(t *testing.T, challenge string, flags byte) *http.Request {
+	t.Helper()
+	clientDataJSON := fmt.Appendf(nil, `{"type":"webauthn.create","challenge":%q,"origin":"http://localhost:3000","crossOrigin":false}`, challenge)
+	rawID, err := base64.RawURLEncoding.DecodeString(p.credentialID)
+	require.NoError(t, err)
+	pubKey, err := hex.DecodeString(p.publicKeyHex(t))
+	require.NoError(t, err)
+	coseKey, err := cose.NewKeyEC2(cose.AlgorithmES256, pubKey[1:33], pubKey[33:65], nil)
+	require.NoError(t, err)
+	coseKeyBytes, err := coseKey.MarshalCBOR()
+	require.NoError(t, err)
+
+	rpIDHash := sha256.Sum256([]byte("localhost"))
+	authenticatorData := slices.Concat(rpIDHash[:], []byte{flags | authenticatorFlagAT, 0, 0, 0, 0},
+		make([]byte, 16), binary.BigEndian.AppendUint16(nil, uint16(len(rawID))), rawID, coseKeyBytes)
+	// CBOR map {"fmt": "none", "attStmt": {}, "authData": <bytes>}, hand-encoded.
+	attestationObject := slices.Concat([]byte{0xa3, 0x63}, []byte("fmt"), []byte{0x64}, []byte("none"),
+		[]byte{0x67}, []byte("attStmt"), []byte{0xa0}, []byte{0x68}, []byte("authData"),
+		[]byte{0x58, byte(len(authenticatorData))}, authenticatorData)
+
+	b64 := base64.RawURLEncoding.EncodeToString
+	body := fmt.Sprintf(`{"id":%q,"rawId":%q,"type":"public-key","response":{"clientDataJSON":%q,"attestationObject":%q}}`,
+		p.credentialID, p.credentialID, b64(clientDataJSON), b64(attestationObject))
+	return &http.Request{Body: io.NopCloser(strings.NewReader(body))}
+}
+
+// assertionRequest builds the authentication/finish body for a challenge, as the browser would for origin
+// http://localhost:3000 (RP ID "localhost").
+func (p *softwarePasskey) assertionRequest(t *testing.T, challenge, userHandle string, flags byte) *http.Request {
+	t.Helper()
+	clientDataJSON := fmt.Appendf(nil, `{"type":"webauthn.get","challenge":%q,"origin":"http://localhost:3000","crossOrigin":false}`, challenge)
+	rpIDHash := sha256.Sum256([]byte("localhost"))
+	authenticatorData := slices.Concat(rpIDHash[:], []byte{flags, 0, 0, 0, 0})
+	clientDataHash := sha256.Sum256(clientDataJSON)
+	digest := sha256.Sum256(slices.Concat(authenticatorData, clientDataHash[:]))
+	signature, err := ecdsa.SignASN1(rand.Reader, p.key, digest[:])
+	require.NoError(t, err)
+
+	b64 := base64.RawURLEncoding.EncodeToString
+	body := fmt.Sprintf(`{"id":%q,"rawId":%q,"type":"public-key","response":{"clientDataJSON":%q,"authenticatorData":%q,"signature":%q,"userHandle":%q}}`,
+		p.credentialID, p.credentialID, b64(clientDataJSON), b64(authenticatorData), b64(signature), b64([]byte(userHandle)))
+	return &http.Request{Body: io.NopCloser(strings.NewReader(body))}
 }
 
 func TestBuildPasskeyDisplayName(t *testing.T) {
@@ -185,6 +272,12 @@ func Test_WebAuthnService_StartPasskeyRegistration(t *testing.T) {
 		assert.Equal(t, protocol.Platform, creation.Response.AuthenticatorSelection.AuthenticatorAttachment)
 		assert.Equal(t, protocol.VerificationRequired, creation.Response.AuthenticatorSelection.UserVerification)
 
+		// Only ES256 is offered: the wallet can use nothing else, and the finish step rejects other keys before verifying anything.
+		assert.Equal(t, []protocol.CredentialParameter{
+			{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgES256},
+		}, creation.Response.Parameters)
+		assert.Equal(t, protocol.PreferNoAttestation, creation.Response.Attestation)
+
 		_, err = sessionCache.Get(ctx, creation.Response.Challenge.String(), SessionTypeRegistration)
 		require.NoError(t, err)
 	})
@@ -253,8 +346,59 @@ func Test_WebAuthnService_FinishPasskeyRegistration(t *testing.T) {
 
 		credential, err := service.FinishPasskeyRegistration(ctx, wallet.Token, req)
 		assert.Nil(t, credential)
-		assert.Error(t, err)
+		assert.ErrorIs(t, err, ErrRegistrationVerificationFailed)
 		assert.Contains(t, err.Error(), "parsing credential creation response")
+	})
+
+	service, serviceErr := NewWebAuthnService(models, newTestSessionCache(t, dbConnectionPool))
+	require.NoError(t, serviceErr)
+
+	startChallenge := func(t *testing.T, token string) string {
+		t.Helper()
+		creation, err := service.StartPasskeyRegistration(ctx, token)
+		require.NoError(t, err)
+		return creation.Response.Challenge.String()
+	}
+
+	t.Run("registers a passkey that is not backup-eligible", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", "", "", data.PendingWalletStatus)
+		passkey := newSoftwarePasskey(t)
+
+		req := passkey.attestationRequest(t, startChallenge(t, wallet.Token), authenticatorFlagsUPUV)
+		credential, err := service.FinishPasskeyRegistration(ctx, wallet.Token, req)
+		require.NoError(t, err)
+		assert.Equal(t, passkey.credentialID, base64.RawURLEncoding.EncodeToString(credential.ID))
+		assert.False(t, credential.Flags.BackupEligible)
+	})
+
+	t.Run("rejects an attestation without user verification", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", "", "", data.PendingWalletStatus)
+		passkey := newSoftwarePasskey(t)
+
+		req := passkey.attestationRequest(t, startChallenge(t, wallet.Token), authenticatorFlagUP)
+		credential, err := service.FinishPasskeyRegistration(ctx, wallet.Token, req)
+		assert.Nil(t, credential)
+		assert.ErrorIs(t, err, ErrRegistrationVerificationFailed)
+	})
+
+	t.Run("rejects an RSA credential key at the algorithm check, before verifying its attestation", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", "", "", data.PendingWalletStatus)
+
+		body := testutils.RSAPackedAttestationBody(t, "localhost", "http://localhost:3000", startChallenge(t, wallet.Token), 256, false)
+		req := &http.Request{Body: io.NopCloser(bytes.NewReader(body))}
+		credential, err := service.FinishPasskeyRegistration(ctx, wallet.Token, req)
+		assert.Nil(t, credential)
+		assert.ErrorIs(t, err, ErrRegistrationVerificationFailed)
+		// The library's step-16 error: the key never reached a signature verification.
+		var protocolErr *protocol.Error
+		require.ErrorAs(t, err, &protocolErr)
+		assert.Equal(t, "Credential public key algorithm not supported", protocolErr.DevInfo)
 	})
 }
 
@@ -315,10 +459,81 @@ func Test_WebAuthnService_FinishPasskeyAuthentication(t *testing.T) {
 			Body: io.NopCloser(bytes.NewBufferString(`invalid json`)),
 		}
 
-		retrievedWallet, err := service.FinishPasskeyAuthentication(ctx, req)
+		retrievedWallet, credential, err := service.FinishPasskeyAuthentication(ctx, req)
 		assert.Nil(t, retrievedWallet)
-		assert.Error(t, err)
+		assert.Nil(t, credential)
+		assert.ErrorIs(t, err, ErrAuthenticationVerificationFailed)
 		assert.Contains(t, err.Error(), "parsing credential request response")
+	})
+
+	startChallenge := func(t *testing.T) string {
+		t.Helper()
+		assertion, err := service.StartPasskeyAuthentication(ctx)
+		require.NoError(t, err)
+		return assertion.Response.Challenge.String()
+	}
+
+	t.Run("logs in a passkey that is not backup-eligible", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		passkey := newSoftwarePasskey(t)
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", passkey.credentialID, passkey.publicKeyHex(t), data.SuccessWalletStatus)
+
+		req := passkey.assertionRequest(t, startChallenge(t), wallet.Token, authenticatorFlagsUPUV)
+		retrievedWallet, credential, err := service.FinishPasskeyAuthentication(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, wallet.Token, retrievedWallet.Token)
+		assert.False(t, credential.Flags.BackupEligible)
+	})
+
+	t.Run("logs in a backup-eligible passkey", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		passkey := newSoftwarePasskey(t)
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", passkey.credentialID, passkey.publicKeyHex(t), data.SuccessWalletStatus)
+
+		req := passkey.assertionRequest(t, startChallenge(t), wallet.Token, authenticatorFlagsUPUVBEBS)
+		retrievedWallet, credential, err := service.FinishPasskeyAuthentication(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, wallet.Token, retrievedWallet.Token)
+		assert.True(t, credential.Flags.BackupEligible)
+	})
+
+	t.Run("rejects a signature from another key", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		passkey := newSoftwarePasskey(t)
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", passkey.credentialID, passkey.publicKeyHex(t), data.SuccessWalletStatus)
+		impostor := &softwarePasskey{key: newSoftwarePasskey(t).key, credentialID: passkey.credentialID}
+
+		req := impostor.assertionRequest(t, startChallenge(t), wallet.Token, authenticatorFlagsUPUV)
+		retrievedWallet, credential, err := service.FinishPasskeyAuthentication(ctx, req)
+		assert.Nil(t, retrievedWallet)
+		assert.Nil(t, credential)
+		assert.ErrorIs(t, err, ErrAuthenticationVerificationFailed)
+	})
+
+	t.Run("rejects an unknown credential ID", func(t *testing.T) {
+		passkey := newSoftwarePasskey(t)
+
+		req := passkey.assertionRequest(t, startChallenge(t), "unknown-wallet", authenticatorFlagsUPUV)
+		retrievedWallet, credential, err := service.FinishPasskeyAuthentication(ctx, req)
+		assert.Nil(t, retrievedWallet)
+		assert.Nil(t, credential)
+		assert.ErrorIs(t, err, ErrAuthenticationVerificationFailed)
+	})
+
+	t.Run("returns ErrWalletNotReady for a pending wallet", func(t *testing.T) {
+		defer data.DeleteAllEmbeddedWalletsFixtures(t, ctx, dbConnectionPool)
+
+		passkey := newSoftwarePasskey(t)
+		wallet := data.CreateEmbeddedWalletFixture(t, ctx, dbConnectionPool, "", "", "", passkey.credentialID, passkey.publicKeyHex(t), data.PendingWalletStatus)
+
+		req := passkey.assertionRequest(t, startChallenge(t), wallet.Token, authenticatorFlagsUPUV)
+		retrievedWallet, credential, err := service.FinishPasskeyAuthentication(ctx, req)
+		assert.Nil(t, retrievedWallet)
+		assert.Nil(t, credential)
+		assert.ErrorIs(t, err, ErrWalletNotReady)
 	})
 }
 

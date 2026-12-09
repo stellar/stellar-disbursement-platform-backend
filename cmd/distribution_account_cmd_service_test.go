@@ -2,13 +2,20 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/shopspring/decimal"
 	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/protocols/horizon"
+	"github.com/stellar/go-stellar-sdk/protocols/horizon/operations"
+	"github.com/stellar/go-stellar-sdk/support/log"
+	"github.com/stellar/go-stellar-sdk/support/render/problem"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -18,6 +25,7 @@ import (
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/services"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/assets"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/services/mocks"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/transactionsubmission/engine"
@@ -46,6 +54,10 @@ func Test_DistAccCmdService_RotateDistributionAccount(t *testing.T) {
 	oldAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
 	newAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
 	hostAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+
+	// The repair case adopts newAccount, so the vault must hold its key.
+	vault := tssStore.NewDBVaultModel(dbConnectionPool)
+	require.NoError(t, vault.BatchInsert(ctx, []*tssStore.DBVaultEntry{{PublicKey: newAccount.Address, EncryptedPrivateKey: "encrypted"}}))
 
 	testCases := []struct {
 		name       string
@@ -78,6 +90,74 @@ func Test_DistAccCmdService_RotateDistributionAccount(t *testing.T) {
 					Once()
 			},
 			expectedError: "",
+		},
+		{
+			name: "🎉 finishes an earlier rotation whose merge already executed",
+			setupMocks: func(
+				distAccServiceMock *mocks.MockDistributionAccountService,
+				horizonClientMock *horizonclient.MockClient,
+				signerRouterMock *sigMocks.MockSignerRouter,
+				distAccountResolverMock *sigMocks.MockDistributionAccountResolver,
+			) {
+				distAccountResolverMock.
+					On("DistributionAccountFromContext", mock.Anything).
+					Return(oldAccount, nil).
+					Once()
+
+				const mergeTx = "49f32e5e4f7f8df133be6235679517df1f138d254ca6c4c9f0c9298395b0d8d9"
+				merge := operations.AccountMerge{Base: operations.Base{TransactionHash: mergeTx}, Account: oldAccount.Address, Into: newAccount.Address}
+				history, txOps := operations.OperationsPage{}, operations.OperationsPage{}
+				history.Embedded.Records = []operations.Operation{merge}
+				txOps.Embedded.Records = []operations.Operation{operations.CreateAccount{Funder: oldAccount.Address, Account: newAccount.Address}, merge}
+				horizonClientMock.On("AccountDetail", horizonclient.AccountRequest{AccountID: oldAccount.Address}).
+					Return(horizon.Account{}, horizonclient.Error{Problem: problem.P{Type: "https://stellar.org/horizon-errors/not_found", Status: http.StatusNotFound}}).
+					Once()
+				horizonClientMock.On("Operations", horizonclient.OperationRequest{ForAccount: oldAccount.Address, Order: horizonclient.OrderDesc, Limit: 200}).
+					Return(history, nil).
+					Once()
+				horizonClientMock.On("Operations", horizonclient.OperationRequest{ForTransaction: mergeTx, Limit: 200}).
+					Return(txOps, nil).
+					Once()
+
+				// No BatchInsert: the repair creates no key, it only deletes the old one.
+				signerRouterMock.
+					On("Delete", mock.Anything, oldAccount).
+					Return(nil).
+					Once()
+			},
+			expectedError: "",
+		},
+		{
+			name: "refuses to adopt an account whose key is not in the vault",
+			setupMocks: func(
+				distAccServiceMock *mocks.MockDistributionAccountService,
+				horizonClientMock *horizonclient.MockClient,
+				signerRouterMock *sigMocks.MockSignerRouter,
+				distAccountResolverMock *sigMocks.MockDistributionAccountResolver,
+			) {
+				distAccountResolverMock.
+					On("DistributionAccountFromContext", mock.Anything).
+					Return(oldAccount, nil).
+					Once()
+
+				// The exposed old key moved the funds into an account this SDP never created a key for.
+				const mergeTx = "18fa839a3c4a4ad4184f0e53de8163959f38adf98d36797a5200775ae42a9b61"
+				attackerAccount := keypair.MustRandom().Address()
+				merge := operations.AccountMerge{Base: operations.Base{TransactionHash: mergeTx}, Account: oldAccount.Address, Into: attackerAccount}
+				history, txOps := operations.OperationsPage{}, operations.OperationsPage{}
+				history.Embedded.Records = []operations.Operation{merge}
+				txOps.Embedded.Records = []operations.Operation{operations.CreateAccount{Funder: oldAccount.Address, Account: attackerAccount}, merge}
+				horizonClientMock.On("AccountDetail", horizonclient.AccountRequest{AccountID: oldAccount.Address}).
+					Return(horizon.Account{}, horizonclient.Error{Problem: problem.P{Type: "https://stellar.org/horizon-errors/not_found", Status: http.StatusNotFound}}).
+					Once()
+				horizonClientMock.On("Operations", horizonclient.OperationRequest{ForAccount: oldAccount.Address, Order: horizonclient.OrderDesc, Limit: 200}).
+					Return(history, nil).
+					Once()
+				horizonClientMock.On("Operations", horizonclient.OperationRequest{ForTransaction: mergeTx, Limit: 200}).
+					Return(txOps, nil).
+					Once()
+			},
+			expectedError: "could not be loaded, so nothing was changed",
 		},
 		{
 			name: "fails when distribution account resolver returns error",
@@ -125,6 +205,13 @@ func Test_DistAccCmdService_RotateDistributionAccount(t *testing.T) {
 					Return(oldAccount, nil).
 					Once()
 
+				horizonClientMock.On("AccountDetail", horizonclient.AccountRequest{AccountID: oldAccount.Address}).
+					Return(horizon.Account{AccountID: oldAccount.Address}, nil).
+					Once()
+				distAccServiceMock.
+					On("GetBalances", mock.Anything, &oldAccount).
+					Return(map[data.Asset]decimal.Decimal{}, nil).
+					Once()
 				signerRouterMock.
 					On("BatchInsert", mock.Anything, schema.DistributionAccountStellarDBVault, 1).
 					Return(nil, fmt.Errorf("batch insert error")).
@@ -176,6 +263,7 @@ func Test_DistAccCmdService_RotateDistributionAccount(t *testing.T) {
 				maxBaseFee:                 100,
 				nativeAssetBootstrapAmount: 5,
 				models:                     models,
+				vault:                      vault,
 			}
 
 			// Call the method
@@ -203,6 +291,102 @@ func Test_DistAccCmdService_RotateDistributionAccount(t *testing.T) {
 				assert.Equal(t, newAccount.Address, *defaultWallet.Address)
 			}
 
+			horizonClientMock.AssertExpectations(t)
+		})
+	}
+}
+
+func Test_DistributionAccountService_rotateDefaultAccount_bridge(t *testing.T) {
+	ctx := context.Background()
+	dbt := dbtest.Open(t)
+	defer dbt.Close()
+	dbConnectionPool, err := db.OpenDBConnectionPool(dbt.DSN)
+	require.NoError(t, err)
+	defer dbConnectionPool.Close()
+	models, err := data.NewModels(dbConnectionPool)
+	require.NoError(t, err)
+
+	oldAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	newAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	hostAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+
+	testCases := []struct {
+		name          string
+		noBridge      bool
+		deleteErr     error
+		redirectErr   error
+		expectedError string
+	}{
+		{name: "redirects the virtual account to the new account"},
+		{
+			name:          "redirects the virtual account even when deleting the old key fails",
+			deleteErr:     errors.New("record not found"),
+			expectedError: "from the vault failed: record not found",
+		},
+		{
+			name:          "warns when Bridge isn't configured for the command",
+			noBridge:      true,
+			expectedError: "rotation completed, but the Bridge on-ramp was not redirected because Bridge isn't configured for this command",
+		},
+		{
+			name:          "warns when the redirect fails",
+			redirectErr:   errors.New("bridge down"),
+			expectedError: "rotation completed, but the Bridge on-ramp could not be redirected to the new account (see the log)",
+		},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			data.CleanupBridgeIntegration(t, ctx, dbConnectionPool)
+			_, err := dbConnectionPool.ExecContext(ctx, `
+				INSERT INTO bridge_integration (
+					status, kyc_link_id, customer_id, opted_in_by, opted_in_at,
+					virtual_account_id, virtual_account_created_by, virtual_account_created_at
+				) VALUES (
+					'READY_FOR_DEPOSIT', 'kyc-link-123', 'customer-123', 'user-123', NOW(),
+					'va-123', 'user-123', NOW()
+				)`)
+			require.NoError(t, err)
+
+			distAccServiceMock := mocks.NewMockDistributionAccountService(t)
+			ledgerTrackerMock := preconditionsMocks.NewMockLedgerNumberTracker(t)
+			horizonClientMock := &horizonclient.MockClient{}
+			signatureServiceMock, signerRouterMock, distAccResolverMock := signing.NewMockSignatureService(t)
+			ledgerTrackerMock.On("GetLedgerBounds").Return(&txnbuild.LedgerBounds{MinLedger: 100, MaxLedger: 200}, nil).Maybe()
+			distAccResolverMock.On("HostDistributionAccount").Return(hostAccount).Maybe()
+			distAccResolverMock.On("DistributionAccountFromContext", mock.Anything).Return(oldAccount, nil).Once()
+			setupAccountCreationMocks(distAccServiceMock, horizonClientMock, signerRouterMock, oldAccount, newAccount)
+			signerRouterMock.On("Delete", mock.Anything, oldAccount).Return(tc.deleteErr).Once()
+
+			var bridgeOnRamp services.BridgeOnRamp
+			if !tc.noBridge {
+				bridgeOnRampMock := mocks.NewMockBridgeOnRamp(t)
+				bridgeOnRampMock.On("RedirectVirtualAccount", mock.Anything, "customer-123", "va-123", newAccount).Return(tc.redirectErr).Once()
+				bridgeOnRamp = bridgeOnRampMock
+			}
+
+			testTenant := tenant.CreateTenantFixture(t, ctx, dbConnectionPool, fmt.Sprintf("bridge-tenant-%d", i), oldAccount.Address)
+			service := DistributionAccountService{
+				distAccService: distAccServiceMock,
+				submitterEngine: engine.SubmitterEngine{
+					HorizonClient:       horizonClientMock,
+					LedgerNumberTracker: ledgerTrackerMock,
+					SignatureService:    signatureServiceMock,
+					MaxBaseFee:          150,
+				},
+				tenantManager:              tenant.NewManager(tenant.WithDatabase(dbConnectionPool)),
+				maxBaseFee:                 100,
+				nativeAssetBootstrapAmount: 5,
+				models:                     models,
+				bridgeOnRamp:               bridgeOnRamp,
+			}
+
+			rotateErr := (&DistAccCmdService{}).RotateDistributionAccount(sdpcontext.SetTenantInContext(ctx, testTenant), service)
+			if tc.expectedError == "" {
+				require.NoError(t, rotateErr)
+			} else {
+				require.ErrorContains(t, rotateErr, tc.expectedError)
+			}
 			horizonClientMock.AssertExpectations(t)
 		})
 	}
@@ -253,7 +437,9 @@ func setupAccountCreationMocks(
 
 	signerRouterMock.
 		On("SignFeeBumpStellarTransaction", mock.Anything, mock.AnythingOfType("*txnbuild.FeeBumpTransaction"), mock.Anything).
-		Return(&txnbuild.FeeBumpTransaction{}, nil).
+		Return(func(_ context.Context, tx *txnbuild.FeeBumpTransaction, _ ...schema.TransactionAccount) *txnbuild.FeeBumpTransaction {
+			return tx
+		}, nil).
 		Once()
 
 	horizonClientMock.On("SubmitFeeBumpTransactionWithOptions",
@@ -342,7 +528,9 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 
 	setupFeeBumpSigning := func(signerRouterMock *sigMocks.MockSignerRouter) {
 		signerRouterMock.On("SignFeeBumpStellarTransaction", mock.Anything, mock.AnythingOfType("*txnbuild.FeeBumpTransaction"), hostAccount).
-			Return(&txnbuild.FeeBumpTransaction{}, nil).
+			Return(func(_ context.Context, tx *txnbuild.FeeBumpTransaction, _ ...schema.TransactionAccount) *txnbuild.FeeBumpTransaction {
+				return tx
+			}, nil).
 			Once()
 	}
 
@@ -351,6 +539,11 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 			mock.AnythingOfType("*txnbuild.FeeBumpTransaction"),
 			horizonclient.SubmitTxOpts{SkipMemoRequiredCheck: true},
 		).Return(horizon.Transaction{}, err)
+	}
+
+	setupTimeoutThenLookup := func(horizonClientMock *horizonclient.MockClient, tx horizon.Transaction, err error) {
+		setupTransactionSubmission(horizonClientMock, horizonclient.Error{Problem: problem.P{Status: http.StatusGatewayTimeout}})
+		horizonClientMock.On("TransactionDetail", mock.AnythingOfType("string")).Return(tx, err)
 	}
 
 	testCases := []struct {
@@ -406,6 +599,7 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				horizonClientMock *horizonclient.MockClient,
 				signerRouterMock *sigMocks.MockSignerRouter,
 			) {
+				setupBasicBalances(distAccServiceMock)
 				signerRouterMock.
 					On("BatchInsert", mock.Anything, schema.DistributionAccountStellarDBVault, 1).
 					Return(nil, fmt.Errorf("connection error")).
@@ -421,6 +615,7 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				horizonClientMock *horizonclient.MockClient,
 				signerRouterMock *sigMocks.MockSignerRouter,
 			) {
+				setupBasicBalances(distAccServiceMock)
 				signerRouterMock.
 					On("BatchInsert", mock.Anything, schema.DistributionAccountStellarDBVault, 1).
 					Return([]schema.TransactionAccount{}, nil).
@@ -436,7 +631,6 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				horizonClientMock *horizonclient.MockClient,
 				signerRouterMock *sigMocks.MockSignerRouter,
 			) {
-				setupSuccessfulBatchInsert(signerRouterMock)
 				distAccServiceMock.
 					On("GetBalances", mock.Anything, &oldAccount).
 					Return(nil, fmt.Errorf("failed to fetch balances")).
@@ -458,6 +652,7 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				horizonClientMock.On("AccountDetail", horizonclient.AccountRequest{
 					AccountID: oldAccount.Address,
 				}).Return(horizon.Account{}, fmt.Errorf("horizon error")).Once()
+				signerRouterMock.On("Delete", mock.Anything, newAccount).Return(nil).Once()
 			},
 			expectedError:      "building and signing transaction: refreshing old account details: horizon error",
 			expectedNewAccount: nil,
@@ -477,6 +672,7 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 					On("SignStellarTransaction", mock.Anything, mock.AnythingOfType("*txnbuild.Transaction"), oldAccount, newAccount).
 					Return(nil, fmt.Errorf("signing error")).
 					Once()
+				signerRouterMock.On("Delete", mock.Anything, newAccount).Return(nil).Once()
 			},
 			expectedError:      "building and signing transaction: signing transfer transaction: signing error",
 			expectedNewAccount: nil,
@@ -496,12 +692,13 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				signerRouterMock.On("SignFeeBumpStellarTransaction", mock.Anything, mock.AnythingOfType("*txnbuild.FeeBumpTransaction"), hostAccount).
 					Return(nil, fmt.Errorf("fee bump signing error")).
 					Once()
+				signerRouterMock.On("Delete", mock.Anything, newAccount).Return(nil).Once()
 			},
 			expectedError:      "building and signing transaction: signing fee bump transaction with host account",
 			expectedNewAccount: nil,
 		},
 		{
-			name: "fails when SubmitFeeBumpTransactionWithOptions returns an error",
+			name: "fails when Horizon refuses the transaction",
 			setupMocks: func(
 				distAccServiceMock *mocks.MockDistributionAccountService,
 				horizonClientMock *horizonclient.MockClient,
@@ -512,9 +709,66 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				setupAccountDetail(horizonClientMock)
 				setupSuccessfulSigning(signerRouterMock, nil)
 				setupFeeBumpSigning(signerRouterMock)
-				setupTransactionSubmission(horizonClientMock, fmt.Errorf("transaction submission error"))
+				setupTransactionSubmission(horizonClientMock, horizonclient.Error{Problem: problem.P{
+					Status: http.StatusBadRequest,
+					Extras: map[string]interface{}{"result_codes": map[string]interface{}{"transaction": "tx_failed", "operations": []string{"op_underfunded"}}},
+				}})
+				signerRouterMock.On("Delete", mock.Anything, newAccount).Return(nil).Once()
 			},
-			expectedError:      "building and signing transaction: submitting account migration transaction: transaction submission error",
+			expectedError:      "submitting account migration transaction: not executed, so nothing moved",
+			expectedNewAccount: nil,
+		},
+		{
+			name: "🎉 succeeds when Horizon times out but the tx executed",
+			setupMocks: func(
+				distAccServiceMock *mocks.MockDistributionAccountService,
+				horizonClientMock *horizonclient.MockClient,
+				signerRouterMock *sigMocks.MockSignerRouter,
+			) {
+				setupSuccessfulBatchInsert(signerRouterMock)
+				setupBasicBalances(distAccServiceMock)
+				setupAccountDetail(horizonClientMock)
+				setupSuccessfulSigning(signerRouterMock, nil)
+				setupFeeBumpSigning(signerRouterMock)
+				setupTimeoutThenLookup(horizonClientMock, horizon.Transaction{Successful: true, FeeAccount: hostAccount.Address}, nil)
+			},
+			expectedError:      "",
+			expectedNewAccount: &newAccount,
+		},
+		{
+			name: "fails when Horizon times out and the tx failed on the ledger",
+			setupMocks: func(
+				distAccServiceMock *mocks.MockDistributionAccountService,
+				horizonClientMock *horizonclient.MockClient,
+				signerRouterMock *sigMocks.MockSignerRouter,
+			) {
+				setupSuccessfulBatchInsert(signerRouterMock)
+				setupBasicBalances(distAccServiceMock)
+				setupAccountDetail(horizonClientMock)
+				setupSuccessfulSigning(signerRouterMock, nil)
+				setupFeeBumpSigning(signerRouterMock)
+				setupTimeoutThenLookup(horizonClientMock, horizon.Transaction{Successful: false}, nil)
+				signerRouterMock.On("Delete", mock.Anything, newAccount).Return(nil).Once()
+			},
+			expectedError:      "was included but failed, so nothing moved",
+			expectedNewAccount: nil,
+		},
+		{
+			name: "fails when Horizon times out and the tx is not found after its last valid ledger",
+			setupMocks: func(
+				distAccServiceMock *mocks.MockDistributionAccountService,
+				horizonClientMock *horizonclient.MockClient,
+				signerRouterMock *sigMocks.MockSignerRouter,
+			) {
+				setupSuccessfulBatchInsert(signerRouterMock)
+				setupBasicBalances(distAccServiceMock)
+				setupAccountDetail(horizonClientMock)
+				setupSuccessfulSigning(signerRouterMock, nil)
+				setupFeeBumpSigning(signerRouterMock)
+				setupTimeoutThenLookup(horizonClientMock, horizon.Transaction{},
+					horizonclient.Error{Problem: problem.P{Type: "https://stellar.org/horizon-errors/not_found", Status: http.StatusNotFound}})
+			},
+			expectedError:      "was not included by its last valid ledger 200, so nothing moved",
 			expectedNewAccount: nil,
 		},
 	}
@@ -541,6 +795,7 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				On("GetLedgerBounds").
 				Return(&txnbuild.LedgerBounds{MinLedger: 100, MaxLedger: 200}, nil).
 				Maybe()
+			ledgerTrackerMock.On("GetLedgerNumber").Return(200, nil).Maybe()
 
 			tc.setupMocks(
 				distAccServiceMock,
@@ -554,6 +809,8 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				submitterEngine:            submitterEngine,
 				maxBaseFee:                 100,
 				nativeAssetBootstrapAmount: 5,
+				reconcileInterval:          time.Millisecond,
+				reconcileTimeout:           50 * time.Millisecond,
 			}
 
 			// Call the method
@@ -568,6 +825,266 @@ func Test_distributionAccountService_createNewStellarAccountFromAccount(t *testi
 				assert.Equal(t, tc.expectedNewAccount, result)
 			}
 
+			horizonClientMock.AssertExpectations(t)
+		})
+	}
+}
+
+// reconcileMigrationTx looks up the inner tx hash and gives a verdict only once the ledger settles it: executed, failed
+// on the ledger, or not included by its last valid ledger. Anything else is reported as unknown.
+func Test_DistributionAccountService_reconcileMigrationTx(t *testing.T) {
+	const innerHash = "1ec0a692cf3815df747ab5fc87c7f9ec16388f3b5f9f3c2cc87183ee894aed5f"
+	const maxLedger = 200
+	hostAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	oldAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	newAccount := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	notFound := horizonclient.Error{Problem: problem.P{Type: "https://stellar.org/horizon-errors/not_found", Status: http.StatusNotFound}}
+	unavailable := horizonclient.Error{Problem: problem.P{Status: http.StatusServiceUnavailable}}
+
+	type lookup struct {
+		ledger int
+		tx     horizon.Transaction
+		err    error
+	}
+	testCases := []struct {
+		name            string
+		lookups         []lookup // answered in order; the last one repeats
+		cancelled       bool
+		wantErrContains string
+		wantFailed      bool
+		wantReplaced    bool
+	}{
+		{
+			name:    "found and successful -> executed",
+			lookups: []lookup{{150, horizon.Transaction{Successful: true, FeeAccount: hostAccount.Address}, nil}},
+		},
+		{
+			name:         "found under someone else's fee bump -> executed, warns that it was replaced",
+			lookups:      []lookup{{150, horizon.Transaction{Successful: true, FeeAccount: keypair.MustRandom().Address()}, nil}},
+			wantReplaced: true,
+		},
+		{
+			name:            "found but failed on the ledger -> nothing moved",
+			lookups:         []lookup{{150, horizon.Transaction{Successful: false}, nil}},
+			wantErrContains: "was included but failed, so nothing moved",
+			wantFailed:      true,
+		},
+		{
+			name: "not found before the last valid ledger, then found -> keeps looking",
+			lookups: []lookup{
+				{150, horizon.Transaction{}, notFound},
+				{160, horizon.Transaction{Successful: true, FeeAccount: hostAccount.Address}, nil},
+			},
+		},
+		{
+			name:            "not found once the last valid ledger is ingested -> not included",
+			lookups:         []lookup{{150, horizon.Transaction{}, notFound}, {maxLedger, horizon.Transaction{}, notFound}},
+			wantErrContains: "was not included by its last valid ledger 200, so nothing moved",
+		},
+		{
+			name:            "lookups keep failing -> unknown after the cap",
+			lookups:         []lookup{{maxLedger, horizon.Transaction{}, unavailable}},
+			wantErrContains: "could not confirm transaction " + innerHash + " (no answer after",
+		},
+		{
+			name:            "context cancelled -> unknown",
+			lookups:         []lookup{{150, horizon.Transaction{}, notFound}},
+			cancelled:       true,
+			wantErrContains: "context canceled",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+
+			ledgerTrackerMock := preconditionsMocks.NewMockLedgerNumberTracker(t)
+			horizonClientMock := &horizonclient.MockClient{}
+			for i, l := range tc.lookups {
+				ledgerCall := ledgerTrackerMock.On("GetLedgerNumber").Return(l.ledger, nil)
+				txCall := horizonClientMock.On("TransactionDetail", innerHash).Return(l.tx, l.err)
+				if i < len(tc.lookups)-1 {
+					ledgerCall.Once()
+					txCall.Once()
+				}
+			}
+			signatureServiceMock, _, distAccResolverMock := signing.NewMockSignatureService(t)
+			distAccResolverMock.On("HostDistributionAccount").Return(hostAccount).Maybe()
+
+			service := DistributionAccountService{
+				submitterEngine: engine.SubmitterEngine{
+					HorizonClient:       horizonClientMock,
+					LedgerNumberTracker: ledgerTrackerMock,
+					SignatureService:    signatureServiceMock,
+				},
+				reconcileInterval: time.Millisecond,
+				reconcileTimeout:  50 * time.Millisecond,
+			}
+
+			getEntries := log.DefaultLogger.StartTest(log.WarnLevel)
+			err := service.reconcileMigrationTx(ctx, innerHash, maxLedger, oldAccount, newAccount)
+			replaced := false
+			for _, entry := range getEntries() {
+				replaced = replaced || strings.Contains(entry.Message, "the SDP's fee bump was replaced")
+			}
+			assert.Equal(t, tc.wantReplaced, replaced)
+			if tc.wantErrContains == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErrContains)
+			}
+			assert.Equal(t, tc.wantFailed, errors.Is(err, errMigrationFailed))
+			assert.False(t, errors.Is(err, errMigrationNotExecuted), "reconciling reports a failed transaction only as errMigrationFailed")
+			horizonClientMock.AssertExpectations(t)
+		})
+	}
+}
+
+// findCompletedRotation adopts the account an earlier run merged the recorded account into only when that run's tx
+// created it and this SDP holds its key; anything else is refused with nothing changed.
+func Test_DistributionAccountService_findCompletedRotation(t *testing.T) {
+	ctx := context.Background()
+	recorded := schema.NewDefaultStellarTransactionAccount(keypair.MustRandom().Address())
+	destination := keypair.MustRandom().Address()
+	const mergeTx = "a549335bc22e2a14fb011657ba44a7b4c44f0cc141f414d59405e4890c238d85"
+	notFound := horizonclient.Error{Problem: problem.P{Type: "https://stellar.org/horizon-errors/not_found", Status: http.StatusNotFound}}
+	unavailable := horizonclient.Error{Problem: problem.P{Status: http.StatusServiceUnavailable}}
+
+	historyRequest := func(cursor string) horizonclient.OperationRequest {
+		return horizonclient.OperationRequest{ForAccount: recorded.Address, Order: horizonclient.OrderDesc, Limit: 200, Cursor: cursor}
+	}
+	txOpsRequest := horizonclient.OperationRequest{ForTransaction: mergeTx, Limit: 200}
+	page := func(records ...operations.Operation) operations.OperationsPage {
+		p := operations.OperationsPage{}
+		p.Embedded.Records = records
+		return p
+	}
+	// fullPage holds 200 operations that are not a merge out of the recorded account, with paging tokens <prefix>-<i>.
+	fullPage := func(prefix string) operations.OperationsPage {
+		records := []operations.Operation{operations.AccountMerge{Base: operations.Base{PT: prefix + "-0"}, Account: keypair.MustRandom().Address(), Into: recorded.Address}}
+		for i := 1; i < 200; i++ {
+			records = append(records, operations.Payment{Base: operations.Base{PT: fmt.Sprintf("%s-%d", prefix, i)}})
+		}
+		return page(records...)
+	}
+	merge := operations.AccountMerge{Base: operations.Base{TransactionHash: mergeTx}, Account: recorded.Address, Into: destination}
+	create := operations.CreateAccount{Funder: recorded.Address, Account: destination}
+	accountGone := func(hc *horizonclient.MockClient) {
+		hc.On("AccountDetail", horizonclient.AccountRequest{AccountID: recorded.Address}).Return(horizon.Account{}, notFound).Once()
+	}
+
+	testCases := []struct {
+		name            string
+		setup           func(hc *horizonclient.MockClient)
+		holdsKeyErr     error
+		wantFound       bool
+		wantErrContains string
+	}{
+		{
+			name: "recorded account still exists -> normal rotation",
+			setup: func(hc *horizonclient.MockClient) {
+				hc.On("AccountDetail", horizonclient.AccountRequest{AccountID: recorded.Address}).Return(horizon.Account{AccountID: recorded.Address}, nil).Once()
+			},
+		},
+		{
+			name: "account lookup fails -> nothing changed",
+			setup: func(hc *horizonclient.MockClient) {
+				hc.On("AccountDetail", horizonclient.AccountRequest{AccountID: recorded.Address}).Return(horizon.Account{}, unavailable).Once()
+			},
+			wantErrContains: "looking up account",
+		},
+		{
+			name: "no history for the account -> refused",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				hc.On("Operations", historyRequest("")).Return(operations.OperationsPage{}, notFound).Once()
+			},
+			wantErrContains: "was not found and Horizon has no record of it being merged",
+		},
+		{
+			name: "history without a merge out of the account -> refused",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				hc.On("Operations", historyRequest("")).Return(page(operations.Payment{}), nil).Once()
+			},
+			wantErrContains: "was not found and Horizon has no record of it being merged",
+		},
+		{
+			name: "history read fails -> nothing changed",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				hc.On("Operations", historyRequest("")).Return(operations.OperationsPage{}, unavailable).Once()
+			},
+			wantErrContains: "reading the history of account",
+		},
+		{
+			name: "no merge in the first 50 pages -> refused",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				cursor := ""
+				for i := 0; i < 50; i++ {
+					prefix := fmt.Sprintf("p%d", i)
+					hc.On("Operations", historyRequest(cursor)).Return(fullPage(prefix), nil).Once()
+					cursor = prefix + "-199"
+				}
+			},
+			wantErrContains: "its latest 10000 operations on Horizon include no merge out of it",
+		},
+		{
+			name: "merge tx did not create the destination -> refused",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				hc.On("Operations", historyRequest("")).Return(page(merge), nil).Once()
+				hc.On("Operations", txOpsRequest).Return(page(merge), nil).Once()
+			},
+			wantErrContains: "which did not create",
+		},
+		{
+			name: "destination key not held -> refused",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				hc.On("Operations", historyRequest("")).Return(page(merge), nil).Once()
+				hc.On("Operations", txOpsRequest).Return(page(create, merge), nil).Once()
+			},
+			holdsKeyErr:     errors.New("record not found"),
+			wantErrContains: "could not be loaded, so nothing was changed",
+		},
+		{
+			name: "merge on page 2, behind a merge into the account -> adopts the destination",
+			setup: func(hc *horizonclient.MockClient) {
+				accountGone(hc)
+				hc.On("Operations", historyRequest("")).Return(fullPage("p0"), nil).Once()
+				hc.On("Operations", historyRequest("p0-199")).Return(page(operations.Payment{}, merge), nil).Once()
+				hc.On("Operations", txOpsRequest).Return(page(create, merge), nil).Once()
+			},
+			wantFound: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			horizonClientMock := &horizonclient.MockClient{}
+			tc.setup(horizonClientMock)
+			service := DistributionAccountService{submitterEngine: engine.SubmitterEngine{HorizonClient: horizonClientMock}}
+			holdsKey := func(_ context.Context, address string) error {
+				assert.Equal(t, destination, address)
+				return tc.holdsKeyErr
+			}
+
+			adopted, found, err := service.findCompletedRotation(ctx, recorded, holdsKey)
+			if tc.wantErrContains == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErrContains)
+			}
+			assert.Equal(t, tc.wantFound, found)
+			if tc.wantFound {
+				assert.Equal(t, schema.TransactionAccount{Address: destination, Type: recorded.Type, Status: recorded.Status}, adopted)
+			}
 			horizonClientMock.AssertExpectations(t)
 		})
 	}
@@ -609,7 +1126,7 @@ func setupWalletMergeMocks(
 	}).Return(horizon.Account{
 		AccountID: oldAccount.Address,
 		Sequence:  100,
-	}, nil).Once()
+	}, nil).Twice()
 
 	var capturedTx *txnbuild.Transaction
 	signerRouterMock.
@@ -625,7 +1142,9 @@ func setupWalletMergeMocks(
 
 	signerRouterMock.
 		On("SignFeeBumpStellarTransaction", mock.Anything, mock.AnythingOfType("*txnbuild.FeeBumpTransaction"), mock.Anything).
-		Return(&txnbuild.FeeBumpTransaction{}, nil).
+		Return(func(_ context.Context, tx *txnbuild.FeeBumpTransaction, _ ...schema.TransactionAccount) *txnbuild.FeeBumpTransaction {
+			return tx
+		}, nil).
 		Once()
 
 	horizonClientMock.On("SubmitFeeBumpTransactionWithOptions",
@@ -720,8 +1239,8 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 			Once()
 		setupWalletMergeMocks(t, distAccServiceMock, horizonClientMock, signerRouterMock, tenantAccount, new(string))
 
-		// The key delete is the LAST step: asserting the row is already synced when it fails is
-		// what pins the ordering requirement.
+		// The key delete comes after the row sync: asserting the row is already synced when it fails
+		// is what pins the ordering requirement.
 		signerRouterMock.On("Delete", mock.Anything, tenantAccount).
 			Return(fmt.Errorf("vault unavailable")).
 			Once()
@@ -758,6 +1277,17 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 			Type:    wallet.AccountType,
 			Status:  wallet.AccountStatus,
 		}
+		// The tenant has a Bridge virtual account, yet rotating a non-default wallet must not call Bridge.
+		_, insertErr := dbConnectionPool.ExecContext(ctx, `
+			INSERT INTO bridge_integration (
+				status, kyc_link_id, customer_id, opted_in_by, opted_in_at,
+				virtual_account_id, virtual_account_created_by, virtual_account_created_at
+			) VALUES (
+				'READY_FOR_DEPOSIT', 'kyc-link-123', 'customer-123', 'user-123', NOW(),
+				'va-123', 'user-123', NOW()
+			)`)
+		require.NoError(t, insertErr)
+		t.Cleanup(func() { data.CleanupBridgeIntegration(t, ctx, dbConnectionPool) })
 
 		submitterEngine, horizonClientMock, signerRouterMock, distAccResolverMock := newSubmitterEngine(t)
 		distAccServiceMock := mocks.NewMockDistributionAccountService(t)
@@ -774,6 +1304,7 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 			nativeAssetBootstrapAmount: 5,
 			models:                     models,
 			walletKeyService:           walletKeyService,
+			bridgeOnRamp:               mocks.NewMockBridgeOnRamp(t), // no expectations: any Bridge call fails the test
 			walletID:                   wallet.ID,
 		}
 		require.NoError(t, service.rotateDistributionAccount(tenantCtx))
@@ -856,6 +1387,109 @@ func Test_DistributionAccountService_rotate_multiWallet(t *testing.T) {
 		// The old key survives the failure — nothing is lost, it is simply not cleaned up yet.
 		_, kErr = walletKeyService.GetPrivateKey(ctx, oldAddress)
 		require.NoError(t, kErr)
+
+		horizonClientMock.AssertExpectations(t)
+	})
+
+	t.Run("--wallet-id finishes an earlier rotation whose merge already executed", func(t *testing.T) {
+		wallet, oldAddress := seedWallet(t, "wallet-rotate-repair")
+		// The earlier run stored this key and its merge confirmed, but the wallet row was never updated.
+		merged := keypair.MustRandom()
+		require.NoError(t, walletKeyService.StoreKey(ctx, merged.Address(), merged.Seed()))
+
+		submitterEngine, horizonClientMock, _, distAccResolverMock := newSubmitterEngine(t)
+		distAccServiceMock := mocks.NewMockDistributionAccountService(t)
+		distAccResolverMock.On("DistributionAccountFromContext", mock.Anything).Return(tenantAccount, nil).Once()
+
+		const mergeTx = "3615f844a26b885b4967f0ea227c9eebbe8ab5d0f1c0d64d973ed455816a30e1"
+		mergeOp := operations.AccountMerge{Base: operations.Base{TransactionHash: mergeTx}, Account: oldAddress, Into: merged.Address()}
+		history, txOps := operations.OperationsPage{}, operations.OperationsPage{}
+		history.Embedded.Records = []operations.Operation{mergeOp}
+		txOps.Embedded.Records = []operations.Operation{operations.CreateAccount{Funder: oldAddress, Account: merged.Address()}, mergeOp}
+		horizonClientMock.On("AccountDetail", horizonclient.AccountRequest{AccountID: oldAddress}).
+			Return(horizon.Account{}, horizonclient.Error{Problem: problem.P{Type: "https://stellar.org/horizon-errors/not_found", Status: http.StatusNotFound}}).
+			Once()
+		horizonClientMock.On("Operations", horizonclient.OperationRequest{ForAccount: oldAddress, Order: horizonclient.OrderDesc, Limit: 200}).
+			Return(history, nil).
+			Once()
+		horizonClientMock.On("Operations", horizonclient.OperationRequest{ForTransaction: mergeTx, Limit: 200}).
+			Return(txOps, nil).
+			Once()
+
+		service := DistributionAccountService{
+			distAccService:             distAccServiceMock,
+			submitterEngine:            submitterEngine,
+			tenantManager:              tenantManager,
+			maxBaseFee:                 100,
+			nativeAssetBootstrapAmount: 5,
+			models:                     models,
+			walletKeyService:           walletKeyService,
+			walletID:                   wallet.ID,
+		}
+		require.NoError(t, service.rotateDistributionAccount(tenantCtx))
+
+		// The row names the merged-into account and its key stays; nothing was migrated (no balance read or signing).
+		rotated, gErr := models.DistributionWallets.Get(ctx, dbConnectionPool, wallet.ID)
+		require.NoError(t, gErr)
+		require.NotNil(t, rotated.Address)
+		assert.Equal(t, merged.Address(), *rotated.Address)
+		_, kErr := walletKeyService.GetPrivateKey(ctx, merged.Address())
+		require.NoError(t, kErr)
+		_, kErr = walletKeyService.GetPrivateKey(ctx, oldAddress)
+		require.ErrorIs(t, kErr, tssStore.ErrRecordNotFound)
+
+		horizonClientMock.AssertExpectations(t)
+	})
+
+	t.Run("--wallet-id deletes the new key when the tx was never sent", func(t *testing.T) {
+		wallet, oldAddress := seedWallet(t, "wallet-rotate-unsent")
+		oldAccount := schema.TransactionAccount{
+			Address: oldAddress,
+			Type:    wallet.AccountType,
+			Status:  wallet.AccountStatus,
+		}
+
+		submitterEngine, horizonClientMock, signerRouterMock, distAccResolverMock := newSubmitterEngine(t)
+		distAccServiceMock := mocks.NewMockDistributionAccountService(t)
+		distAccResolverMock.On("DistributionAccountFromContext", mock.Anything).Return(tenantAccount, nil).Once()
+		distAccServiceMock.
+			On("GetBalances", mock.Anything, &oldAccount).
+			Return(map[data.Asset]decimal.Decimal{{Code: "XLM"}: decimal.NewFromFloat(20.0)}, nil).
+			Once()
+		horizonClientMock.On("AccountDetail", horizonclient.AccountRequest{AccountID: oldAddress}).
+			Return(horizon.Account{AccountID: oldAddress, Sequence: 100}, nil).
+			Twice()
+		var mintedAddress string
+		signerRouterMock.
+			On("SignStellarTransaction", mock.Anything, mock.AnythingOfType("*txnbuild.Transaction"), oldAccount, mock.AnythingOfType("schema.TransactionAccount")).
+			Run(func(args mock.Arguments) {
+				mintedAddress = args.Get(3).(schema.TransactionAccount).Address
+			}).
+			Return(nil, fmt.Errorf("signing error")).
+			Once()
+
+		service := DistributionAccountService{
+			distAccService:             distAccServiceMock,
+			submitterEngine:            submitterEngine,
+			tenantManager:              tenantManager,
+			maxBaseFee:                 100,
+			nativeAssetBootstrapAmount: 5,
+			models:                     models,
+			walletKeyService:           walletKeyService,
+			walletID:                   wallet.ID,
+		}
+		require.ErrorContains(t, service.rotateDistributionAccount(tenantCtx), "not executed, so nothing moved")
+		require.NotEmpty(t, mintedAddress)
+
+		// The new key is gone; the old key and the wallet row are untouched.
+		_, kErr := walletKeyService.GetPrivateKey(ctx, mintedAddress)
+		require.ErrorIs(t, kErr, tssStore.ErrRecordNotFound)
+		_, kErr = walletKeyService.GetPrivateKey(ctx, oldAddress)
+		require.NoError(t, kErr)
+		unchanged, gErr := models.DistributionWallets.Get(ctx, dbConnectionPool, wallet.ID)
+		require.NoError(t, gErr)
+		require.NotNil(t, unchanged.Address)
+		assert.Equal(t, oldAddress, *unchanged.Address)
 
 		horizonClientMock.AssertExpectations(t)
 	})

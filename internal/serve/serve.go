@@ -218,7 +218,6 @@ func (opts *ServeOptions) SetupDependencies() error {
 
 		sep45Service, sep45Err := services.NewSEP45Service(services.SEP45ServiceOptions{
 			RPCClient:               rpcClient,
-			TOMLClient:              nil,
 			JWTManager:              sep24JWTManager,
 			NetworkPassphrase:       opts.NetworkPassphrase,
 			WebAuthVerifyContractID: opts.Sep45ContractID,
@@ -246,7 +245,7 @@ func (opts *ServeOptions) SetupDependencies() error {
 		if bootstrapAmount <= 0 {
 			bootstrapAmount = tenant.MinTenantDistributionAccountAmount
 		}
-		opts.distributionWalletService, err = services.NewDistributionWalletManagementService(opts.Models, opts.SubmitterEngine, walletKeyService, bootstrapAmount)
+		opts.distributionWalletService, err = services.NewDistributionWalletManagementService(opts.Models, opts.SubmitterEngine, walletKeyService, bootstrapAmount, opts.BridgeService)
 		if err != nil {
 			return fmt.Errorf("creating distribution wallet management service: %w", err)
 		}
@@ -409,11 +408,11 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 		r.Use(apiKeyAuthenticator.Middleware(middleware.AuthenticateMiddleware(authManager, o.tenantManager)))
 		r.Use(middleware.EnsureTenantMiddleware)
 
+		// Routes wrapped in RequirePermission accept API keys. Routes behind a bare AnyRoleMiddleware
+		// are for signed-in users carrying a token.
+
 		// API Key management endpoints
-		r.With(middleware.RequirePermission(
-			data.WriteAll,
-			middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.DeveloperUserRole),
-		)).Route("/api-keys", func(r chi.Router) {
+		r.With(middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.DeveloperUserRole)).Route("/api-keys", func(r chi.Router) {
 			apiKeyHandler := httphandler.APIKeyHandler{
 				Models:           o.Models,
 				AuthManager:      authManager,
@@ -462,10 +461,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 				r.Patch("/activation", userHandler.UserActivation)
 			})
 		})
-		r.With(middleware.RequirePermission(
-			data.ReadAll,
-			middleware.AnyRoleMiddleware(authManager),
-		)).Post("/refresh-token", httphandler.RefreshTokenHandler{AuthManager: authManager, TenantManager: o.tenantManager}.PostRefreshToken)
+		r.With(middleware.AnyRoleMiddleware(authManager)).Post("/refresh-token", httphandler.RefreshTokenHandler{AuthManager: authManager, TenantManager: o.tenantManager}.PostRefreshToken)
 
 		// Disbursement endpoints
 		r.Route("/disbursements", func(r chi.Router) {
@@ -539,7 +535,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 			// Write operations with different role permissions
 			r.With(middleware.RequirePermission(
 				data.WritePayments,
-				middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.FinancialControllerUserRole, data.BusinessUserRole),
+				middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.FinancialControllerUserRole),
 			)).Group(func(r chi.Router) {
 				r.Post("/", paymentsHandler.PostDirectPayment)
 				r.Patch("/retry", paymentsHandler.RetryPayments)
@@ -583,7 +579,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 
 			r.With(middleware.RequirePermission(
 				data.WriteReceivers,
-				middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.FinancialControllerUserRole, data.ApproverUserRole, data.InitiatorUserRole),
+				middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.FinancialControllerUserRole, data.InitiatorUserRole),
 			)).Group(func(r chi.Router) {
 				r.Post("/", receiversHandler.CreateReceiver)
 				r.Patch("/{id}", updateReceiverHandler.UpdateReceiver)
@@ -594,7 +590,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 		})
 
 		r.With(middleware.RequirePermission(
-			data.ReadAll,
+			data.ReadDisbursements,
 			middleware.AnyRoleMiddleware(authManager, data.GetAllRoles()...),
 		)).Get("/registration-contact-types", httphandler.RegistrationContactTypesHandler{}.Get)
 
@@ -608,13 +604,13 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 
 			// Read operations
 			r.With(middleware.RequirePermission(
-				data.ReadAll,
+				data.ReadAssets,
 				middleware.AnyRoleMiddleware(authManager, data.GetAllRoles()...),
 			)).Get("/", assetsHandler.GetAssets)
 
 			// Write operations
 			r.With(middleware.RequirePermission(
-				data.WriteAll,
+				data.WriteAssets,
 				middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.FinancialControllerUserRole, data.DeveloperUserRole),
 			)).Group(func(r chi.Router) {
 				r.Post("/", assetsHandler.CreateAsset)
@@ -711,21 +707,10 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 			PasswordValidator:           o.PasswordValidator,
 			NetworkType:                 o.NetworkType,
 		}
-		r.Route("/profile", func(r chi.Router) {
-			// Read operations
-			r.With(middleware.RequirePermission(
-				data.ReadAll,
-				middleware.AnyRoleMiddleware(authManager, data.GetAllRoles()...),
-			)).Get("/", profileHandler.GetProfile)
-
-			// Write operations
-			r.With(middleware.RequirePermission(
-				data.WriteAll,
-				middleware.AnyRoleMiddleware(authManager, data.GetAllRoles()...),
-			)).Group(func(r chi.Router) {
-				r.Patch("/", profileHandler.PatchUserProfile)
-				r.Patch("/reset-password", profileHandler.PatchUserPassword)
-			})
+		r.With(middleware.AnyRoleMiddleware(authManager, data.GetAllRoles()...)).Route("/profile", func(r chi.Router) {
+			r.Get("/", profileHandler.GetProfile)
+			r.Patch("/", profileHandler.PatchUserProfile)
+			r.Patch("/reset-password", profileHandler.PatchUserPassword)
 		})
 
 		r.Route("/organization", func(r chi.Router) {
@@ -780,7 +765,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 		}
 
 		r.With(middleware.RequirePermission(
-			data.ReadAll,
+			data.ReadDistributionWallets,
 			middleware.AnyRoleMiddleware(authManager, data.GetAllRoles()...),
 		)).Get("/balances", httphandler.BalancesHandler{
 			DistributionAccountResolver: o.SubmitterEngine.DistributionAccountResolver,
@@ -817,7 +802,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 		}
 		r.With(middleware.RequirePermission(
 			data.ReadExports,
-			middleware.AnyRoleMiddleware(authManager, data.OwnerUserRole, data.FinancialControllerUserRole, data.ApproverUserRole, data.InitiatorUserRole),
+			middleware.AnyRoleMiddleware(authManager, data.GetBusinessOperationRoles()...),
 		)).Route("/exports", func(r chi.Router) {
 			r.Get("/disbursements", exportHandler.ExportDisbursements)
 			r.Get("/payments", exportHandler.ExportPayments)
@@ -919,6 +904,7 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 					// Passkey registration + authentication routes
 					if passkeyHandler != nil {
 						r.Route("/passkey", func(r chi.Router) {
+							r.Use(middleware.MaxBodySize(httphandler.MaxPasskeyRequestBodySize))
 							r.Route("/registration", func(r chi.Router) {
 								r.Post("/start", passkeyHandler.StartPasskeyRegistration)
 								r.Post("/finish", passkeyHandler.FinishPasskeyRegistration)
@@ -1006,13 +992,13 @@ func handleHTTP(o ServeOptions) *chi.Mux {
 			r.With(sepauth.WebAuthHeaderTokenAuthenticateMiddleware(o.sep24JWTManager)).Post("/transactions/deposit/interactive", sep24Handler.PostDepositInteractive)
 		})
 
-		sep24QueryTokenAuthenticationMiddleware := sepauth.SEP24QueryTokenAuthenticateMiddleware(o.sep24JWTManager, o.NetworkPassphrase, o.tenantManager, o.SingleTenantMode)
+		sep24QueryTokenAuthenticationMiddleware := sepauth.SEP24QueryTokenAuthenticateMiddleware(o.sep24JWTManager, o.NetworkPassphrase, o.tenantManager, o.SingleTenantMode, o.Models)
 		r.With(sep24QueryTokenAuthenticationMiddleware).Get("/wallet-registration/*", httphandler.SEP24InteractiveDepositHandler{
 			App:      sep24frontend.App,
 			BasePath: "app/dist",
 		}.ServeApp)
 
-		sep24HeaderTokenAuthenticationMiddleware := sepauth.SEP24HeaderTokenAuthenticateMiddleware(o.sep24JWTManager, o.NetworkPassphrase, o.tenantManager, o.SingleTenantMode)
+		sep24HeaderTokenAuthenticationMiddleware := sepauth.SEP24HeaderTokenAuthenticateMiddleware(o.sep24JWTManager, o.NetworkPassphrase, o.tenantManager, o.SingleTenantMode, o.Models)
 		r.With(sep24HeaderTokenAuthenticationMiddleware).Route("/sep24-interactive-deposit", func(r chi.Router) {
 			r.Get("/info", httphandler.ReceiverRegistrationHandler{
 				Models:              o.Models,
