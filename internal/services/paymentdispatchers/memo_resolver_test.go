@@ -146,6 +146,19 @@ func Test_MemoResolver_GetMemo(t *testing.T) {
 			expectedMemo:    schema.Memo{},
 			wantErrContains: "",
 		},
+		{
+			name: "🟢 skip tenant memo for muxed accounts",
+			getCtxFn: func(t *testing.T) context.Context {
+				ctx := context.Background()
+				return sdpcontext.SetTenantInContext(ctx, &tnt)
+			},
+			receiverWallet: data.ReceiverWallet{
+				StellarAddress: "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
+			},
+			orgMemoEnabled:  true,
+			expectedMemo:    schema.Memo{},
+			wantErrContains: "",
+		},
 	}
 
 	for _, tc := range testCases {

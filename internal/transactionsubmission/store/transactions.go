@@ -182,8 +182,8 @@ func (p *Payment) validate() error {
 	if p.Amount.LessThanOrEqual(decimal.Zero) {
 		return fmt.Errorf("amount must be positive")
 	}
-	if !strkey.IsValidEd25519PublicKey(p.Destination) && !strkey.IsValidContractAddress(p.Destination) {
-		return fmt.Errorf("destination %q is not a valid ed25519 public key or contract address", p.Destination)
+	if !sdpUtils.IsValidPaymentDestination(p.Destination) {
+		return fmt.Errorf("destination %q is not a valid ed25519 public key, muxed account or contract address", p.Destination)
 	}
 	return nil
 }

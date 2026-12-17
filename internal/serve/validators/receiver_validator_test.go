@@ -65,6 +65,18 @@ func TestReceiverValidator_ValidateCreateReceiverRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "valid request with phone and muxed account",
+			request: dto.CreateReceiverRequest{
+				PhoneNumber: "+12345678901",
+				ExternalID:  "Rivendell-456",
+				Wallets: []dto.ReceiverWalletRequest{
+					{
+						Address: "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
+					},
+				},
+			},
+		},
+		{
 			name: "missing contact information",
 			request: dto.CreateReceiverRequest{
 				ExternalID: "Mordor-Mount-Doom",
@@ -208,6 +220,24 @@ func TestReceiverValidator_ValidateCreateReceiverRequest(t *testing.T) {
 			errorFields: []string{"wallets[0].memo"},
 			expectedErrors: map[string]string{
 				"wallets[0].memo": "memos are not supported for contract addresses",
+			},
+		},
+		{
+			name: "invalid memo for muxed account",
+			request: dto.CreateReceiverRequest{
+				PhoneNumber: "+12345678901",
+				ExternalID:  "Rivendell-456",
+				Wallets: []dto.ReceiverWalletRequest{
+					{
+						Address: "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
+						Memo:    "should-not-be-here",
+					},
+				},
+			},
+			expectError: true,
+			errorFields: []string{"wallets[0].memo"},
+			expectedErrors: map[string]string{
+				"wallets[0].memo": "memos are not supported for muxed accounts",
 			},
 		},
 	}

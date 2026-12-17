@@ -181,6 +181,25 @@ func Test_TransactionModel_Insert(t *testing.T) {
 		assert.Equal(t, "tenant-id-1", refreshedTx.TenantID)
 	})
 
+	t.Run("🎉 successfully insert a new Payment Transaction to a muxed account", func(t *testing.T) {
+		muxedAccount := "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"
+		transaction, err := txModel.Insert(ctx, Transaction{
+			ExternalID:      "external-id-muxed",
+			TransactionType: TransactionTypePayment,
+			Payment: Payment{
+				AssetCode:   "XLM",
+				Amount:      decimal.NewFromInt(1),
+				Destination: muxedAccount,
+			},
+			TenantID: "tenant-id-1",
+		})
+		require.NoError(t, err)
+
+		refreshedTx, err := txModel.Get(ctx, transaction.ID)
+		require.NoError(t, err)
+		assert.Equal(t, muxedAccount, refreshedTx.Destination)
+	})
+
 	t.Run("🎉 successfully insert a new Wallet Creation Transaction", func(t *testing.T) {
 		transaction, err := txModel.Insert(ctx, Transaction{
 			ExternalID:      "external-id-2",
@@ -1065,6 +1084,7 @@ func Test_Transaction_validate_payment(t *testing.T) {
 	}
 	validAddresses := []string{
 		"GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+		"MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
 		"CAMAMZUOULVWFAB3KRROW5ELPUFHSEKPUALORCFBLFX7XBWWUCUJLR53",
 	}
 

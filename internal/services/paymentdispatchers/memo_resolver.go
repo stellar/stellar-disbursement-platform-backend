@@ -20,7 +20,9 @@ type MemoResolver struct {
 }
 
 func (m *MemoResolver) GetMemo(ctx context.Context, receiverWallet data.ReceiverWallet) (schema.Memo, error) {
-	if strkey.IsValidContractAddress(receiverWallet.StellarAddress) {
+	// A muxed account already carries its ID, so a transaction memo next to it would be ambiguous (SEP-23).
+	if strkey.IsValidContractAddress(receiverWallet.StellarAddress) ||
+		strkey.IsValidMuxedAccountEd25519PublicKey(receiverWallet.StellarAddress) {
 		return schema.Memo{}, nil
 	}
 

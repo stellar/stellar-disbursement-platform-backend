@@ -58,7 +58,10 @@ type WalletValidator struct {
 	*Validator
 }
 
-var ErrMemoNotSupportedForContract = errors.New("wallet address memo is not supported for contract addresses")
+var (
+	ErrMemoNotSupportedForContract     = errors.New("wallet address memo is not supported for contract addresses")
+	ErrMemoNotSupportedForMuxedAccount = errors.New("wallet address memo is not supported for muxed accounts")
+)
 
 // ValidateWalletAddressMemo asserts whether the supplied memo can be used with
 // the given wallet address, and returns the detected memo type if memo is valid.
@@ -70,6 +73,8 @@ func ValidateWalletAddressMemo(walletAddress, memo string) (schema.MemoType, err
 	switch {
 	case strkey.IsValidContractAddress(walletAddress):
 		return "", ErrMemoNotSupportedForContract
+	case strkey.IsValidMuxedAccountEd25519PublicKey(walletAddress):
+		return "", ErrMemoNotSupportedForMuxedAccount
 	case strkey.IsValidEd25519PublicKey(walletAddress):
 		_, memoType, err := schema.ParseMemo(memo)
 		if err != nil {

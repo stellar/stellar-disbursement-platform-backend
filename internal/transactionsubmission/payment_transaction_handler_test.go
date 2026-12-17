@@ -176,6 +176,15 @@ func Test_PaymentHandler_BuildInnerTransaction(t *testing.T) {
 			wantErrorContains:  "memo is not supported for contract destination",
 		},
 		{
+			name:               "returns an error if memo is present for M destination",
+			assetCode:          "XLM",
+			assetIssuer:        "",
+			destinationAddress: "MCBIRB7Q5T53H4L6P5QSI3O6LPD5MBWGM5GHE7A5NY4XT5OT4VCOEAAAAAAAAAAAAF75Y",
+			memoType:           schema.MemoTypeText,
+			memoValue:          "HelloWorld!",
+			wantErrorContains:  "memo is not supported for muxed destination",
+		},
+		{
 			name:               "🎉 successfully build a payment transaction for G destination",
 			assetCode:          "USDC",
 			assetIssuer:        "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
@@ -195,6 +204,20 @@ func Test_PaymentHandler_BuildInnerTransaction(t *testing.T) {
 			memoType:           schema.MemoTypeText,
 			memoValue:          "HelloWorld!",
 			wantMemo:           txnbuild.MemoText("HelloWorld!"),
+		},
+		{
+			name:               "🎉 successfully build a payment transaction for M destination",
+			assetCode:          "USDC",
+			assetIssuer:        "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+			destinationAddress: "MCBIRB7Q5T53H4L6P5QSI3O6LPD5MBWGM5GHE7A5NY4XT5OT4VCOEAAAAAAAAAAAAF75Y",
+			wantMemo:           nil,
+		},
+		{
+			name:               "🎉 successfully build a payment transaction with native asset for M destination",
+			assetCode:          "XLM",
+			assetIssuer:        "",
+			destinationAddress: "MCBIRB7Q5T53H4L6P5QSI3O6LPD5MBWGM5GHE7A5NY4XT5OT4VCOEAAAAAAAAAAAAF75Y",
+			wantMemo:           nil,
 		},
 		{
 			name:               "🎉 successfully build a SAC transfer transaction for C destination",
@@ -265,7 +288,7 @@ func Test_PaymentHandler_BuildInnerTransaction(t *testing.T) {
 
 				var operation txnbuild.Operation
 				amount := txJob.Transaction.Amount.StringFixed(7)
-				if strkey.IsValidEd25519PublicKey(tc.destinationAddress) {
+				if strkey.IsValidEd25519PublicKey(tc.destinationAddress) || strkey.IsValidMuxedAccountEd25519PublicKey(tc.destinationAddress) {
 					operation = &txnbuild.Payment{
 						SourceAccount: distributionKP.Address(),
 						Amount:        amount,

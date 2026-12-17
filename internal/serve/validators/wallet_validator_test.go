@@ -296,6 +296,7 @@ func TestAssetReference_Validate(t *testing.T) {
 func TestValidateWalletAddressMemo(t *testing.T) {
 	contractAddress := "CAMAMZUOULVWFAB3KRROW5ELPUFHSEKPUALORCFBLFX7XBWWUCUJLR53"
 	publicKey := "GB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E7PVH"
+	muxedAccount := "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"
 
 	testCases := []struct {
 		name        string
@@ -314,6 +315,19 @@ func TestValidateWalletAddressMemo(t *testing.T) {
 		{
 			name:     "contract address without memo is allowed",
 			address:  contractAddress,
+			memo:     "",
+			wantType: "",
+			wantErr:  nil,
+		},
+		{
+			name:    "muxed account with memo is rejected",
+			address: muxedAccount,
+			memo:    "1234",
+			wantErr: ErrMemoNotSupportedForMuxedAccount,
+		},
+		{
+			name:     "muxed account without memo is allowed",
+			address:  muxedAccount,
 			memo:     "",
 			wantType: "",
 			wantErr:  nil,

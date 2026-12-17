@@ -566,4 +566,38 @@ func Test_ReceiverwalletsHandler_PatchReceiverWallet_MemoValidation(t *testing.T
 		_, memoTypePresent := responseData["stellar_memo_type"]
 		assert.False(t, memoTypePresent)
 	})
+
+	muxedAccount := "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"
+
+	t.Run("requires clearing memo before switching to muxed account", func(t *testing.T) {
+		receiver, rw := createUserManagedReceiverWallet(t, data.RegisteredReceiversWalletStatus)
+		require.NotEmpty(t, rw.StellarMemo)
+
+		resp, payload := doPatch(fmt.Sprintf(`{"stellar_address": "%s"}`, muxedAccount), receiver.ID, rw.ID)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.JSONEq(t, `{"error":"Clear memo before assigning a muxed account"}`, string(payload))
+	})
+
+	t.Run("rejects memo payload when assigning muxed account", func(t *testing.T) {
+		receiver, rw := createUserManagedReceiverWallet(t, data.DraftReceiversWalletStatus)
+
+		resp, payload := doPatch(fmt.Sprintf(`{"stellar_address": "%s","stellar_memo":"memo-value"}`, muxedAccount), receiver.ID, rw.ID)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.JSONEq(t, `{"error":"Memos are not supported for muxed accounts"}`, string(payload))
+	})
+
+	t.Run("allows clearing memo when switching to muxed account", func(t *testing.T) {
+		receiver, rw := createUserManagedReceiverWallet(t, data.RegisteredReceiversWalletStatus)
+		require.NotEmpty(t, rw.StellarMemo)
+
+		resp, payload := doPatch(fmt.Sprintf(`{"stellar_address": "%s","stellar_memo":""}`, muxedAccount), receiver.ID, rw.ID)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, string(payload))
+
+		var responseData map[string]interface{}
+		unmarshalErr := json.Unmarshal(payload, &responseData)
+		require.NoError(t, unmarshalErr)
+		assert.Equal(t, muxedAccount, responseData["stellar_address"])
+		assert.NotContains(t, responseData, "stellar_memo")
+		assert.NotContains(t, responseData, "stellar_memo_type")
+	})
 }

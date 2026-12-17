@@ -9,6 +9,7 @@ import (
 const (
 	validStellarAccount  = "GCFXHS4GXL6BVUCXBWXGTITROWLVYXQKQLF4YH5O5JT3YZXCYPAFBJZB"
 	validContractAccount = "CAMAMZUOULVWFAB3KRROW5ELPUFHSEKPUALORCFBLFX7XBWWUCUJLR53"
+	validMuxedAccount    = "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"
 )
 
 func TestDirectPaymentValidator_ValidateCreateDirectPaymentRequest(t *testing.T) {
@@ -81,6 +82,16 @@ func TestDirectPaymentValidator_ValidateCreateDirectPaymentRequest(t *testing.T)
 			expectValid: true,
 		},
 
+		{
+			name: "🟢 valid native asset with muxed wallet receiver",
+			reqBody: &CreateDirectPaymentRequest{
+				Amount:   "500.25",
+				Asset:    DirectPaymentAsset{Type: testutils.StringPtr("native")},
+				Receiver: DirectPaymentReceiver{WalletAddress: testutils.StringPtr(validMuxedAccount)},
+				Wallet:   DirectPaymentWallet{Address: testutils.StringPtr(validMuxedAccount)},
+			},
+			expectValid: true,
+		},
 		{
 			name: "🟢 valid fiat asset",
 			reqBody: &CreateDirectPaymentRequest{

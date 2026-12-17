@@ -189,7 +189,7 @@ func (v *DirectPaymentValidator) validateReceiverReference(receiver *DirectPayme
 
 	if hasWallet {
 		walletAddr := strings.TrimSpace(*receiver.WalletAddress)
-		v.Check(strkey.IsValidEd25519PublicKey(walletAddr) || strkey.IsValidContractAddress(walletAddr),
+		v.Check(utils.IsValidPaymentDestination(walletAddr),
 			"receiver.wallet_address", "invalid stellar address format")
 		*receiver.WalletAddress = walletAddr
 	}
@@ -212,7 +212,7 @@ func (v *DirectPaymentValidator) validateWalletReference(wallet *DirectPaymentWa
 
 	if hasAddress {
 		address := strings.TrimSpace(*wallet.Address)
-		v.Check(strkey.IsValidEd25519PublicKey(address) || strkey.IsValidContractAddress(address),
+		v.Check(utils.IsValidPaymentDestination(address),
 			"wallet.address", "invalid stellar address format")
 		*wallet.Address = address
 	}
