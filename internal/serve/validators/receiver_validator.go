@@ -6,8 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/stellar/go-stellar-sdk/strkey"
-
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/dto"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/utils"
@@ -76,13 +74,15 @@ func (rv *ReceiverValidator) ValidateCreateReceiverRequest(req *dto.CreateReceiv
 		rv.Check(address != "", fmt.Sprintf("wallets[%d].address", i), "wallet address is required")
 
 		if address != "" {
-			rv.Check(strkey.IsValidEd25519PublicKey(address) || strkey.IsValidContractAddress(address), fmt.Sprintf("wallets[%d].address", i), "invalid stellar address format")
+			rv.Check(utils.IsValidPaymentDestination(address), fmt.Sprintf("wallets[%d].address", i), "invalid stellar address format")
 		}
 
 		if memo != "" {
 			_, err := ValidateWalletAddressMemo(address, memo)
 			if errors.Is(err, ErrMemoNotSupportedForContract) {
 				rv.Check(false, fmt.Sprintf("wallets[%d].memo", i), "memos are not supported for contract addresses")
+			} else if errors.Is(err, ErrMemoNotSupportedForMuxedAccount) {
+				rv.Check(false, fmt.Sprintf("wallets[%d].memo", i), "memos are not supported for muxed accounts")
 			} else {
 				rv.CheckError(err, fmt.Sprintf("wallets[%d].memo", i), "invalid memo format. For more information about memo formats, visit https://docs.stellar.org/learn/encyclopedia/transactions-specialized/memos")
 			}

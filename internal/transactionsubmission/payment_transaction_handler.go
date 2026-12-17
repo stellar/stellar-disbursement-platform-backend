@@ -60,7 +60,12 @@ func (h *PaymentTransactionHandler) BuildInnerTransaction(ctx context.Context, t
 	var txMemo txnbuild.Memo
 	amount := txJob.Transaction.Amount.StringFixed(7)
 
-	if strkey.IsValidEd25519PublicKey(txJob.Transaction.Destination) {
+	isMuxedAccount := strkey.IsValidMuxedAccountEd25519PublicKey(txJob.Transaction.Destination)
+	if isMuxedAccount || strkey.IsValidEd25519PublicKey(txJob.Transaction.Destination) {
+		if isMuxedAccount && txJob.Transaction.Memo != "" {
+			return nil, utils.NewValidationError(fmt.Errorf("memo is not supported for muxed destination (%s)", txJob.Transaction.Destination))
+		}
+
 		memo, err := txJob.Transaction.BuildMemo()
 		if err != nil {
 			return nil, utils.NewValidationError(fmt.Errorf("building memo: %w", err))

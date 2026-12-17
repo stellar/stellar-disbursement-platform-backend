@@ -754,7 +754,7 @@ func (rwu ReceiverWalletUpdate) Validate() error {
 	}
 
 	if rwu.StellarAddress != "" {
-		if !strkey.IsValidEd25519PublicKey(rwu.StellarAddress) && !strkey.IsValidContractAddress(rwu.StellarAddress) {
+		if !utils.IsValidPaymentDestination(rwu.StellarAddress) {
 			return fmt.Errorf("invalid stellar address")
 		}
 	}
@@ -785,16 +785,23 @@ func (rw *ReceiverWalletModel) Update(ctx context.Context, id string, update Rec
 			stellarAddress = existing.StellarAddress
 		}
 
+		var memoNotSupportedErr error
 		if strkey.IsValidContractAddress(stellarAddress) {
+			memoNotSupportedErr = ErrMemosNotSupportedForContractAddresses
+		} else if strkey.IsValidMuxedAccountEd25519PublicKey(stellarAddress) {
+			memoNotSupportedErr = ErrMemosNotSupportedForMuxedAccounts
+		}
+
+		if memoNotSupportedErr != nil {
 			memoIsClear := update.StellarMemo != nil && *update.StellarMemo == ""
 			memoTypeIsClear := update.StellarMemoType == nil || (update.StellarMemoType != nil && *update.StellarMemoType == "")
 
 			if !memoIsClear {
-				return ErrMemosNotSupportedForContractAddresses
+				return memoNotSupportedErr
 			}
 
 			if !memoTypeIsClear {
-				return ErrMemosNotSupportedForContractAddresses
+				return memoNotSupportedErr
 			}
 		}
 	}
@@ -886,6 +893,7 @@ var (
 	ErrUnregisterUserManagedWallet           = errors.New("user managed wallet cannot be unregistered")
 	ErrDuplicateWalletAddress                = errors.New("wallet address already in use")
 	ErrMemosNotSupportedForContractAddresses = errors.New("memos are not supported for contract addresses")
+	ErrMemosNotSupportedForMuxedAccounts     = errors.New("memos are not supported for muxed accounts")
 )
 
 // UpdateStatusToReady updates the status of a receiver wallet to "READY" and clears the stellar address and memo.

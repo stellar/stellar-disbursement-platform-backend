@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -181,6 +182,49 @@ func Test_DisbursementInstructionModel_ProcessAll(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, ErrReceiverWalletAddressMismatch)
 		assert.EqualError(t, err, "registering supplied wallets: receiver wallet address mismatch: line 2 - wallet address for +380-12-345-671 differs from the registered wallet")
+	})
+
+	t.Run("success - known muxed accounts sharing the same base account", func(t *testing.T) {
+		defer cleanup()
+		dbTx := testutils.BeginTxWithRollback(t, ctx, dbConnectionPool)
+
+		instructions := []*DisbursementInstruction{
+			{
+				WalletAddress: "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
+				Amount:        "100.01",
+				ID:            "1",
+				Phone:         "+380-12-345-671",
+			},
+			{
+				WalletAddress: "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAKEGG",
+				Amount:        "100.02",
+				ID:            "2",
+				Phone:         "+380-12-345-672",
+			},
+		}
+		err := di.ProcessAll(ctx, dbTx, DisbursementInstructionsOpts{
+			UserID:             "user-id",
+			Instructions:       instructions,
+			Disbursement:       knownWalletDisbursement,
+			DisbursementUpdate: knownWalletDisbursementUpdate(instructions),
+		})
+		require.NoError(t, err)
+
+		wantAddresses := []string{instructions[0].WalletAddress, instructions[1].WalletAddress}
+
+		var gotAddresses []string
+		err = dbTx.SelectContext(ctx, &gotAddresses, "SELECT stellar_address FROM receiver_wallets WHERE status = $1", RegisteredReceiversWalletStatus)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, wantAddresses, gotAddresses)
+
+		// The audit trigger copies the previous row on every update, so its table must fit muxed accounts too.
+		_, err = dbTx.ExecContext(ctx, "UPDATE receiver_wallets SET status = $1 WHERE stellar_address = ANY($2)", FlaggedReceiversWalletStatus, pq.Array(wantAddresses))
+		require.NoError(t, err)
+
+		var gotAuditAddresses []string
+		err = dbTx.SelectContext(ctx, &gotAuditAddresses, "SELECT DISTINCT stellar_address FROM receiver_wallets_audit WHERE stellar_address = ANY($1)", pq.Array(wantAddresses))
+		require.NoError(t, err)
+		assert.ElementsMatch(t, wantAddresses, gotAuditAddresses)
 	})
 
 	textMemoType := schema.MemoTypeText

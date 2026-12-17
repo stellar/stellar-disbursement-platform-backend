@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Accept muxed accounts (`M...`, SEP-23) as receiver wallet addresses and payment destinations.
+
 ## [7.2.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.2.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.1.0...7.2.0))
 
 ### Added

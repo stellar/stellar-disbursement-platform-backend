@@ -15,6 +15,7 @@ import (
 	"github.com/asaskevich/govalidator"
 	"github.com/nyaruka/phonenumbers"
 	"github.com/stellar/go-stellar-sdk/amount"
+	"github.com/stellar/go-stellar-sdk/strkey"
 	"golang.org/x/net/html"
 
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httperror"
@@ -37,6 +38,14 @@ const (
 	VerificationFieldPinMaxLength = 8
 	VerificationFieldMaxIDLength  = 50
 )
+
+// IsValidPaymentDestination reports whether the address can receive a payment: a Stellar account (G...), a muxed
+// account (M..., SEP-23) or a contract (C...).
+func IsValidPaymentDestination(address string) bool {
+	return strkey.IsValidEd25519PublicKey(address) ||
+		strkey.IsValidMuxedAccountEd25519PublicKey(address) ||
+		strkey.IsValidContractAddress(address)
+}
 
 // ValidatePhoneNumber validates a phone number string according to the E.164 standard.
 // See: https://github.com/firebase/firebase-admin-go/blob/cef91acd46f2fc5d0b3408d8154a0005db5bdb0b/auth/user_mgt.go#L449-L457

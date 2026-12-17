@@ -372,6 +372,12 @@ func TestReceiverResolver_Validate(t *testing.T) {
 			},
 		},
 		{
+			name: "valid muxed wallet address reference",
+			ref: ReceiverReference{
+				WalletAddress: testutils.StringPtr("MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"),
+			},
+		},
+		{
 			name: "valid contract wallet address reference",
 			ref: ReceiverReference{
 				WalletAddress: testutils.StringPtr("CAMAMZUOULVWFAB3KRROW5ELPUFHSEKPUALORCFBLFX7XBWWUCUJLR53"),
@@ -631,6 +637,12 @@ func TestWalletResolver_Validate(t *testing.T) {
 			name: "valid address reference",
 			ref: WalletReference{
 				Address: testutils.StringPtr("GBXGQJWVLWOYHFLVTKWV5FGHA3LNYY2JQKM7OAJAUEQFU6LPCSEFVXON"),
+			},
+		},
+		{
+			name: "valid muxed account reference",
+			ref: WalletReference{
+				Address: testutils.StringPtr("MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"),
 			},
 		},
 		{

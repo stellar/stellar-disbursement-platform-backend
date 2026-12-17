@@ -212,8 +212,8 @@ func (h ReceiverWalletsHandler) PatchReceiverWallet(rw http.ResponseWriter, req 
 	}
 
 	// Validate that stellar_address is a valid Stellar address
-	if !strkey.IsValidEd25519PublicKey(patchRequest.StellarAddress) && !strkey.IsValidContractAddress(patchRequest.StellarAddress) {
-		httperror.BadRequest("stellar_address must be a valid Stellar account or contract address", nil, nil).Render(rw)
+	if !utils.IsValidPaymentDestination(patchRequest.StellarAddress) {
+		httperror.BadRequest("stellar_address must be a valid Stellar account, muxed account or contract address", nil, nil).Render(rw)
 		return
 	}
 
@@ -254,15 +254,24 @@ func (h ReceiverWalletsHandler) PatchReceiverWallet(rw http.ResponseWriter, req 
 			*patchRequest.StellarMemo = trimmed
 		}
 		memoProvided := patchRequest.StellarMemo != nil
-		if strkey.IsValidContractAddress(patchRequest.StellarAddress) {
-			// An empty memo must be explicitly provided to clear existing memos if replacing with a contract address
-			if (currentReceiverWallet.StellarMemo != "" || currentReceiverWallet.StellarMemoType != "") && !memoProvided {
-				return nil, httperror.BadRequest("Clear memo before assigning a contract address", nil, nil)
+		isMuxedAccount := strkey.IsValidMuxedAccountEd25519PublicKey(patchRequest.StellarAddress)
+		if isMuxedAccount || strkey.IsValidContractAddress(patchRequest.StellarAddress) {
+			clearMemoMsg := "Clear memo before assigning a contract address"
+			memoNotSupportedMsg := "Memos are not supported for contract addresses"
+			if isMuxedAccount {
+				clearMemoMsg = "Clear memo before assigning a muxed account"
+				memoNotSupportedMsg = "Memos are not supported for muxed accounts"
 			}
 
-			// Reject any non-empty memo for contract addresses
+			// An empty memo must be explicitly provided to clear existing memos if replacing with an address that doesn't
+			// support them
+			if (currentReceiverWallet.StellarMemo != "" || currentReceiverWallet.StellarMemoType != "") && !memoProvided {
+				return nil, httperror.BadRequest(clearMemoMsg, nil, nil)
+			}
+
+			// Reject any non-empty memo
 			if memoProvided && *patchRequest.StellarMemo != "" {
-				return nil, httperror.BadRequest("Memos are not supported for contract addresses", nil, nil)
+				return nil, httperror.BadRequest(memoNotSupportedMsg, nil, nil)
 			}
 
 			if memoProvided {
@@ -270,7 +279,7 @@ func (h ReceiverWalletsHandler) PatchReceiverWallet(rw http.ResponseWriter, req 
 				walletUpdate.StellarMemoType = utils.Ptr(schema.MemoType(""))
 			}
 		} else if memoProvided {
-			// Validate the memo for non-contract addresses
+			// Validate the memo for classic accounts
 			memoType, memoErr := validators.ValidateWalletAddressMemo(patchRequest.StellarAddress, *patchRequest.StellarMemo)
 			if memoErr != nil {
 				return nil, fmt.Errorf("validating memo %s: %w", *patchRequest.StellarMemo, memoErr)

@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/stellar/go-stellar-sdk/strkey"
-
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/utils"
 )
@@ -67,12 +65,12 @@ func (iv *DisbursementInstructionsValidator) ValidateInstruction(instruction *da
 	if iv.contactType.IncludesWalletAddress {
 		iv.Check(instruction.WalletAddress != "", fmt.Sprintf("line %d - wallet address", lineNumber), "wallet address cannot be empty")
 		if instruction.WalletAddress != "" {
-			iv.Check(strkey.IsValidEd25519PublicKey(instruction.WalletAddress) || strkey.IsValidContractAddress(instruction.WalletAddress), fmt.Sprintf("line %d - wallet address", lineNumber), "invalid wallet address. Must be a valid Stellar public key or contract address")
+			iv.Check(utils.IsValidPaymentDestination(instruction.WalletAddress), fmt.Sprintf("line %d - wallet address", lineNumber), "invalid wallet address. Must be a valid Stellar public key, muxed account or contract address")
 		}
 		if instruction.WalletAddressMemo != "" {
 			_, err := ValidateWalletAddressMemo(instruction.WalletAddress, instruction.WalletAddressMemo)
 			if err != nil {
-				if errors.Is(err, ErrMemoNotSupportedForContract) {
+				if errors.Is(err, ErrMemoNotSupportedForContract) || errors.Is(err, ErrMemoNotSupportedForMuxedAccount) {
 					iv.AddError(fmt.Sprintf("line %d - wallet address memo", lineNumber), err.Error())
 				} else {
 					iv.CheckError(err, fmt.Sprintf("line %d - wallet address memo", lineNumber), "invalid wallet address memo. For more information, visit https://docs.stellar.org/learn/encyclopedia/transactions-specialized/memos")

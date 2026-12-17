@@ -6,12 +6,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/html"
 
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/httperror"
 )
+
+func Test_IsValidPaymentDestination(t *testing.T) {
+	testCases := []struct {
+		name    string
+		address string
+		want    bool
+	}{
+		{"account", "GB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E7PVH", true},
+		{"muxed account", "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG", true},
+		{"contract", "CAMAMZUOULVWFAB3KRROW5ELPUFHSEKPUALORCFBLFX7XBWWUCUJLR53", true},
+		{"empty", "", false},
+		{"muxed account with a bad checksum", "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVH", false},
+		{"truncated muxed account", "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAA", false},
+		{"secret seed", keypair.MustRandom().Seed(), false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsValidPaymentDestination(tc.address))
+		})
+	}
+}
 
 func Test_ValidatePhoneNumber(t *testing.T) {
 	testCases := []struct {

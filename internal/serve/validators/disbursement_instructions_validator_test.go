@@ -303,7 +303,7 @@ func Test_DisbursementInstructionsValidator_ValidateAndGetInstruction(t *testing
 			contactType: data.RegistrationContactTypePhoneAndWalletAddress,
 			hasErrors:   true,
 			expectedErrors: map[string]interface{}{
-				"line 3 - wallet address": "invalid wallet address. Must be a valid Stellar public key or contract address",
+				"line 3 - wallet address": "invalid wallet address. Must be a valid Stellar public key, muxed account or contract address",
 			},
 		},
 		{
@@ -336,6 +336,22 @@ func Test_DisbursementInstructionsValidator_ValidateAndGetInstruction(t *testing
 			hasErrors:   true,
 			expectedErrors: map[string]interface{}{
 				"line 3 - wallet address memo": "wallet address memo is not supported for contract addresses",
+			},
+		},
+		{
+			name: "🔴 WalletAddressMemo is not valid for M WalletAddress contact type",
+			instruction: &data.DisbursementInstruction{
+				WalletAddress:     "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
+				WalletAddressMemo: "1234",
+				Phone:             "+380445555555",
+				ID:                "123456789",
+				Amount:            "100.5",
+			},
+			lineNumber:  3,
+			contactType: data.RegistrationContactTypePhoneAndWalletAddress,
+			hasErrors:   true,
+			expectedErrors: map[string]interface{}{
+				"line 3 - wallet address memo": "wallet address memo is not supported for muxed accounts",
 			},
 		},
 
@@ -417,6 +433,18 @@ func Test_DisbursementInstructionsValidator_ValidateAndGetInstruction(t *testing
 			contactType:       data.RegistrationContactTypePhone,
 			verificationField: data.VerificationTypePin,
 			hasErrors:         false,
+		},
+		{
+			name: "🟢 successfully validates instructions (M WalletAddress)",
+			instruction: &data.DisbursementInstruction{
+				WalletAddress: "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG",
+				Phone:         "+380445555555",
+				ID:            "123456789",
+				Amount:        "100.5",
+			},
+			lineNumber:  3,
+			contactType: data.RegistrationContactTypePhoneAndWalletAddress,
+			hasErrors:   false,
 		},
 		{
 			name: "🟢 successfully validates instructions (C WalletAddress)",

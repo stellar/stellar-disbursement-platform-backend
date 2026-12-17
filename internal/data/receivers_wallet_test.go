@@ -1817,6 +1817,41 @@ func Test_ReceiverWalletModel_Update(t *testing.T) {
 		require.ErrorIs(t, err, ErrMemosNotSupportedForContractAddresses)
 	})
 
+	muxedAccount := "MB3SAK22KSTIFQAV5GCDNPW7RTQCWGFDKALBY5KJ3JRF2DLSED3E6AAAAAAAAAAAAHVVG"
+
+	t.Run("returns error when stored stellar address is muxed and memo update attempted", func(t *testing.T) {
+		receiver := CreateReceiverFixture(t, ctx, dbConnectionPool, &Receiver{})
+		wallet := CreateWalletFixture(t, ctx, dbConnectionPool, "wallet", "https://www.wallet.com", "www.wallet.com", "wallet1://")
+		receiverWallet := CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, RegisteredReceiversWalletStatus)
+		defer DeleteAllReceiverWalletsFixtures(t, ctx, dbConnectionPool)
+
+		err := receiverWalletModel.Update(ctx, receiverWallet.ID, ReceiverWalletUpdate{
+			StellarAddress:  muxedAccount,
+			StellarMemo:     utils.Ptr(""),
+			StellarMemoType: utils.Ptr(schema.MemoType("")),
+		}, dbConnectionPool)
+		require.NoError(t, err)
+
+		err = receiverWalletModel.Update(ctx, receiverWallet.ID, ReceiverWalletUpdate{
+			StellarMemo:     utils.Ptr("123456"),
+			StellarMemoType: utils.Ptr(schema.MemoTypeID),
+		}, dbConnectionPool)
+		require.ErrorIs(t, err, ErrMemosNotSupportedForMuxedAccounts)
+	})
+
+	t.Run("returns error when incoming stellar address is muxed and memo update attempted", func(t *testing.T) {
+		receiver := CreateReceiverFixture(t, ctx, dbConnectionPool, &Receiver{})
+		wallet := CreateWalletFixture(t, ctx, dbConnectionPool, "wallet", "https://www.wallet.com", "www.wallet.com", "wallet1://")
+		receiverWallet := CreateReceiverWalletFixture(t, ctx, dbConnectionPool, receiver.ID, wallet.ID, RegisteredReceiversWalletStatus)
+
+		err := receiverWalletModel.Update(ctx, receiverWallet.ID, ReceiverWalletUpdate{
+			StellarAddress:  muxedAccount,
+			StellarMemo:     utils.Ptr("123456"),
+			StellarMemoType: utils.Ptr(schema.MemoTypeID),
+		}, dbConnectionPool)
+		require.ErrorIs(t, err, ErrMemosNotSupportedForMuxedAccounts)
+	})
+
 	t.Run("returns error when incoming stellar address is contract and memo update attempted", func(t *testing.T) {
 		receiver := CreateReceiverFixture(t, ctx, dbConnectionPool, &Receiver{})
 		wallet := CreateWalletFixture(t, ctx, dbConnectionPool, "wallet", "https://www.wallet.com", "www.wallet.com", "wallet1://")
