@@ -22,10 +22,13 @@ func ExtractTenantNameFromHostName(hostname string) (string, error) {
 		return "", ErrHostnameIsIPAddress
 	}
 
+	// Strip optional trailing DNS root dot before splitting labels
+	hostname = strings.TrimSuffix(hostname, ".")
+
 	// Extract subdomain from hostname (e.g. aidorg.sdp.com -> aidorg)
 	parts := strings.Split(hostname, ".")
-	// If there's more than 2 parts, it means there's a subdomain
-	if len(parts) > 2 {
+	// If there's more than 2 parts and the leading label is non-empty, it means there's a subdomain
+	if len(parts) > 2 && parts[0] != "" {
 		return parts[0], nil
 	}
 	return "", ErrTenantNameNotFound

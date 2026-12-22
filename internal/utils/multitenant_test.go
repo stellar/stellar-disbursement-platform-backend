@@ -99,3 +99,15 @@ func Test_ExtractTenantNameFromHostName(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractTenantNameFromHostNameEdgeCases(t *testing.T) {
+	// Root domain with trailing DNS dot has no subdomain
+	tenant, err := ExtractTenantNameFromHostName("sdp.com.")
+	assert.ErrorIs(t, err, ErrTenantNameNotFound)
+	assert.Empty(t, tenant)
+
+	// Leading dot produces empty first label, not a valid tenant
+	tenant, err = ExtractTenantNameFromHostName(".sdp.com")
+	assert.ErrorIs(t, err, ErrTenantNameNotFound)
+	assert.Empty(t, tenant)
+}
