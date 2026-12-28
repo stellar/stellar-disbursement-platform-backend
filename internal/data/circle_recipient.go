@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -55,14 +54,6 @@ const (
 	CircleRecipientStatusDenied   CircleRecipientStatus = "denied"
 	CircleRecipientStatusFailed   CircleRecipientStatus = "failed"
 )
-
-func CompletedCircleRecipientStatuses() []CircleRecipientStatus {
-	return []CircleRecipientStatus{CircleRecipientStatusActive, CircleRecipientStatusDenied, CircleRecipientStatusFailed, CircleRecipientStatusInactive}
-}
-
-func (s CircleRecipientStatus) IsCompleted() bool {
-	return slices.Contains(CompletedCircleRecipientStatuses(), s)
-}
 
 func ParseRecipientStatus(statusStr string) (CircleRecipientStatus, error) {
 	statusStr = strings.TrimSpace(strings.ToLower(statusStr))
@@ -134,7 +125,8 @@ func (m CircleRecipientModel) Insert(ctx context.Context, receiverWalletID strin
 	return &circleRecipient, nil
 }
 
-// ResetRecipientsForRetryIfNeeded resets the status of the circle recipients for the given payment IDs to NULL if the status is not active.
+// ResetRecipientsForRetryIfNeeded resets the status and sync attempts of the non-active circle recipients of the given
+// payments, so a retry submits them again. The idempotency key and the destination it is bound to are kept.
 func (m CircleRecipientModel) ResetRecipientsForRetryIfNeeded(ctx context.Context, sqlExec db.SQLExecuter, paymentIDs ...string) ([]*CircleRecipient, error) {
 	if len(paymentIDs) == 0 {
 		return nil, fmt.Errorf("at least one payment ID is required: %w", ErrMissingInput)
@@ -147,9 +139,7 @@ func (m CircleRecipientModel) ResetRecipientsForRetryIfNeeded(ctx context.Contex
 			status = NULL,
 			sync_attempts = 0,
 			last_sync_attempt_at = NULL,
-			response_body = NULL,
-			stellar_memo = NULL,
-			stellar_address = NULL
+			response_body = NULL
 		WHERE
 			receiver_wallet_id IN (
 				SELECT DISTINCT receiver_wallet_id
@@ -198,6 +188,43 @@ func (m CircleRecipientModel) Update(ctx context.Context, receiverWalletID strin
 			return nil, fmt.Errorf("circle recipient with receiver_wallet_id %s not found: %w", receiverWalletID, ErrRecordNotFound)
 		}
 		return nil, fmt.Errorf("updating circle recipient: %w", err)
+	}
+
+	return &circleRecipient, nil
+}
+
+// RebindIdempotencyKey gives the recipient a new idempotency key bound to stellarAddress and stellarMemo, and clears the
+// Circle recipient id and status of the previous key. sync_attempts is reset only when resetAttempts is true.
+func (m CircleRecipientModel) RebindIdempotencyKey(ctx context.Context, receiverWalletID, stellarAddress, stellarMemo string, resetAttempts bool) (*CircleRecipient, error) {
+	if receiverWalletID == "" {
+		return nil, fmt.Errorf("receiverWalletID is required")
+	}
+	if stellarAddress == "" {
+		return nil, fmt.Errorf("stellarAddress is required")
+	}
+
+	const query = `
+		UPDATE
+			circle_recipients
+		SET
+			idempotency_key = public.uuid_generate_v4(),
+			stellar_address = $2,
+			stellar_memo = NULLIF($3, ''),
+			circle_recipient_id = NULL,
+			status = NULL,
+			sync_attempts = CASE WHEN $4 THEN 0 ELSE sync_attempts END
+		WHERE
+			receiver_wallet_id = $1
+		RETURNING
+	` + circleRecipientFields
+
+	var circleRecipient CircleRecipient
+	err := m.dbConnectionPool.GetContext(ctx, &circleRecipient, query, receiverWalletID, stellarAddress, stellarMemo, resetAttempts)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("circle recipient with receiver_wallet_id %s not found: %w", receiverWalletID, ErrRecordNotFound)
+		}
+		return nil, fmt.Errorf("rebinding circle recipient idempotency key: %w", err)
 	}
 
 	return &circleRecipient, nil

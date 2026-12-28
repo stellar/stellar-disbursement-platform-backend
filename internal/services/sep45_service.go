@@ -158,7 +158,7 @@ func NewSEP45Service(opts SEP45ServiceOptions) (SEP45Service, error) {
 
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = httpclient.DefaultClient()
+		httpClient = httpclient.NoKeepAliveClient()
 	}
 
 	return &sep45Service{

@@ -94,7 +94,7 @@ func (c *CirclePaymentTransferDispatcher) sendPaymentsToCircle(ctx context.Conte
 			}
 
 			// 5. Update the payment status based on the transfer status
-			if err = c.updatePaymentStatusForCircleTransfer(ctx, sdpDBTx, transfer, payment); err != nil {
+			if err = c.updatePaymentStatusForCircleTransfer(ctx, sdpDBTx, transfer, payment, payment.ReceiverWallet.StellarAddress, memo.Value); err != nil {
 				return fmt.Errorf("updating payment status for Circle transfer: %w", err)
 			}
 		}
@@ -139,14 +139,19 @@ func (c *CirclePaymentTransferDispatcher) updateCircleTransferRequest(
 	return nil
 }
 
-// updatePaymentStatusForCircleTransfer updates the payment status based on the transfer status.
-func (c *CirclePaymentTransferDispatcher) updatePaymentStatusForCircleTransfer(ctx context.Context, sdpDBTx db.DBTransaction, transfer *circle.Transfer, payment *data.Payment) error {
+// updatePaymentStatusForCircleTransfer sets the payment status from Circle's transfer. A transfer to another address or
+// memo than requested was made earlier under the same idempotency key: it is recorded with a note and never resent.
+func (c *CirclePaymentTransferDispatcher) updatePaymentStatusForCircleTransfer(ctx context.Context, sdpDBTx db.DBTransaction, transfer *circle.Transfer, payment *data.Payment, requestedAddress, requestedMemo string) error {
 	paymentStatus, err := transfer.Status.ToPaymentStatus()
 	if err != nil {
 		return fmt.Errorf("converting CIRCLE transfer status to SDP Payment status: %w", err)
 	}
 
 	statusMsg := fmt.Sprintf("Transfer %s is %s in Circle", transfer.ID, transfer.Status)
+	if dest := transfer.Destination; dest.Address != "" && (dest.Address != requestedAddress || dest.AddressTag != requestedMemo) {
+		log.Ctx(ctx).Errorf("Circle returned transfer %q for another destination than the one requested for payment ID %s", transfer.ID, payment.ID)
+		statusMsg += fmt.Sprintf(". Circle returned it for address %s with memo %q, not the current address %s with memo %q: it was submitted earlier under the same idempotency key and is not sent again", dest.Address, dest.AddressTag, requestedAddress, requestedMemo)
+	}
 	err = c.sdpModels.Payment.UpdateStatus(ctx, sdpDBTx, payment.ID, paymentStatus, &statusMsg, transfer.TransactionHash)
 	if err != nil {
 		return fmt.Errorf("marking payment as %s: %w", paymentStatus, err)

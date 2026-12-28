@@ -13,6 +13,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/support/render/httpjson"
 
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/bridge"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
 	ctxHelper "github.com/stellar/stellar-disbursement-platform-backend/internal/serve/auth"
@@ -670,6 +671,10 @@ func (h DistributionWalletsHandler) PostPromoteDistributionWalletToDefault(rw ht
 			httperror.BadRequest(services.ErrCannotPromoteWallet.Error(), err, nil).Render(rw)
 		case errors.Is(err, data.ErrRecordNotFound):
 			httperror.NotFound("distribution wallet not found", err, nil).Render(rw)
+		case errors.Is(err, bridge.ErrBridgeUSDCTrustlineRequired):
+			httperror.BadRequest("the new default wallet needs a USDC trustline because the Bridge virtual account pays the default wallet", err, nil).Render(rw)
+		case errors.Is(err, services.ErrBridgeOnRampNotUpdated):
+			httperror.InternalError(ctx, services.ErrBridgeOnRampNotUpdated.Error(), err, nil).Render(rw)
 		default:
 			httperror.InternalError(ctx, "Cannot promote distribution wallet to default", err, nil).Render(rw)
 		}

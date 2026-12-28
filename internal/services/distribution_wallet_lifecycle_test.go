@@ -38,7 +38,7 @@ func Test_DistributionWallet_lifecycle(t *testing.T) {
 	walletKeyService, err := tssSvc.NewDistributionWalletKeyService(dbConnectionPool, keypair.MustRandom().Seed())
 	require.NoError(t, err)
 	// Lifecycle operations never touch the network; an empty engine suffices.
-	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5)
+	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5, nil)
 	require.NoError(t, err)
 
 	// Seed: default wallet + two extra active wallets (raw inserts; provisioning is covered
@@ -232,7 +232,7 @@ func Test_DistributionWallet_promotion_reassigns_tenant_account(t *testing.T) {
 	require.NoError(t, err)
 	walletKeyService, err := tssSvc.NewDistributionWalletKeyService(tenantPool, keypair.MustRandom().Seed())
 	require.NoError(t, err)
-	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5)
+	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5, nil)
 	require.NoError(t, err)
 
 	ctx = sdpcontext.SetTenantInContext(ctx, tnt)
@@ -306,7 +306,7 @@ func Test_DistributionWallet_promoteScope(t *testing.T) {
 
 	walletKeyService, err := tssSvc.NewDistributionWalletKeyService(dbConnectionPool, keypair.MustRandom().Seed())
 	require.NoError(t, err)
-	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5)
+	svc, err := NewDistributionWalletManagementService(models, engine.SubmitterEngine{}, walletKeyService, 5, nil)
 	require.NoError(t, err)
 
 	defaultWallet := data.EnsureDefaultDistributionWalletFixture(t, ctx, dbConnectionPool)

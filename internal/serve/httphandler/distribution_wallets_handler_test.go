@@ -19,6 +19,7 @@ import (
 
 	"github.com/stellar/stellar-disbursement-platform-backend/db"
 	"github.com/stellar/stellar-disbursement-platform-backend/db/dbtest"
+	"github.com/stellar/stellar-disbursement-platform-backend/internal/bridge"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/data"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/sdpcontext"
 	"github.com/stellar/stellar-disbursement-platform-backend/internal/serve/middleware"
@@ -435,6 +436,49 @@ func Test_DistributionWalletsHandler_ownersAreTenantWide(t *testing.T) {
 	}
 	require.True(t, promoteCalled)
 	assert.Nil(t, promoteScope)
+}
+
+// Test_DistributionWalletsHandler_promoteBridgeErrors pins how a promotion refused because of the Bridge on-ramp is reported.
+func Test_DistributionWalletsHandler_promoteBridgeErrors(t *testing.T) {
+	testCases := []struct {
+		name         string
+		err          error
+		wantStatus   int
+		wantContains string
+	}{
+		{
+			name:         "new default has no USDC trustline",
+			err:          fmt.Errorf("%w: %w", services.ErrBridgeOnRampNotUpdated, bridge.ErrBridgeUSDCTrustlineRequired),
+			wantStatus:   http.StatusBadRequest,
+			wantContains: "the new default wallet needs a USDC trustline",
+		},
+		{
+			name:         "any other Bridge failure",
+			err:          fmt.Errorf("%w: %w", services.ErrBridgeOnRampNotUpdated, errors.New("bridge down")),
+			wantStatus:   http.StatusInternalServerError,
+			wantContains: services.ErrBridgeOnRampNotUpdated.Error(),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := DistributionWalletsHandler{
+				AuthManager: newWalletScopeOwnerMock(),
+				Service: &mockDistributionWalletService{
+					promoteFn: func(context.Context, string, []string) (*data.DistributionWallet, error) { return nil, tc.err },
+				},
+			}
+			r := chi.NewRouter()
+			r.Post("/distribution-wallets/{id}/promote-to-default", handler.PostPromoteDistributionWalletToDefault)
+
+			req := httptest.NewRequest(http.MethodPost, "/distribution-wallets/dw-any/promote-to-default", nil)
+			rr := httptest.NewRecorder()
+			r.ServeHTTP(rr, req.WithContext(sdpcontext.SetUserIDInContext(req.Context(), "payments-test-owner")))
+
+			assert.Equal(t, tc.wantStatus, rr.Code)
+			assert.Contains(t, rr.Body.String(), tc.wantContains)
+		})
+	}
 }
 
 // Test_DistributionWalletsHandler_grantIsNotInert pins that a grant is rejected exactly when the grantee

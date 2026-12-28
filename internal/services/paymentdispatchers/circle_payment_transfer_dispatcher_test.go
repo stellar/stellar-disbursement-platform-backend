@@ -209,6 +209,7 @@ func Test_CirclePaymentTransferDispatcher_DispatchPayments_success(t *testing.T)
 		IsMemoTracingEnabled bool
 		paymentToDispatch    *data.Payment
 		fnAssertMemo         func(t *testing.T, p data.Payment, pReq circle.PaymentRequest)
+		earlierDestination   *circle.TransferAccount
 	}{
 		{
 			name:                 "posting a Circle Transfer with ReceiverWallet memo",
@@ -233,6 +234,18 @@ func Test_CirclePaymentTransferDispatcher_DispatchPayments_success(t *testing.T)
 			fnAssertMemo: func(t *testing.T, p data.Payment, pReq circle.PaymentRequest) {
 				assert.Equal(t, tenant.GenerateHashFromBaseURL(*tnt.BaseURL), pReq.DestinationStellarMemo)
 			},
+		},
+		{
+			name:               "Circle returns an earlier transfer to another address: kept, with a note",
+			paymentToDispatch:  paymentWithMemo,
+			fnAssertMemo:       func(t *testing.T, p data.Payment, pReq circle.PaymentRequest) {},
+			earlierDestination: &circle.TransferAccount{Type: circle.TransferAccountTypeBlockchain, Address: rwWithoutMemo.StellarAddress, AddressTag: rwWithMemo.StellarMemo, Chain: circle.StellarChainCode},
+		},
+		{
+			name:               "Circle returns an earlier transfer with another memo: kept, with a note",
+			paymentToDispatch:  paymentWithMemo,
+			fnAssertMemo:       func(t *testing.T, p data.Payment, pReq circle.PaymentRequest) {},
+			earlierDestination: &circle.TransferAccount{Type: circle.TransferAccountTypeBlockchain, Address: rwWithMemo.StellarAddress, AddressTag: "999", Chain: circle.StellarChainCode},
 		},
 	}
 
@@ -275,23 +288,19 @@ func Test_CirclePaymentTransferDispatcher_DispatchPayments_success(t *testing.T)
 
 					tc.fnAssertMemo(t, *p, pReq)
 				}).
-				Return(&circle.Transfer{
-					ID:     circleTransferID,
-					Status: circle.TransferStatusPending,
-					Source: circle.TransferAccount{
-						ID:   circleWalletID,
-						Type: circle.TransferAccountTypeWallet,
-					},
-					Destination: circle.TransferAccount{
-						Address:    p.ReceiverWallet.StellarAddress,
-						AddressTag: p.ReceiverWallet.StellarMemo,
-						Chain:      circle.StellarChainCode,
-					},
-					Amount: circle.Balance{
-						Amount:   p.Amount,
-						Currency: "USD",
-					},
-				}, nil).
+				Return(func(_ context.Context, pReq circle.PaymentRequest) (*circle.Transfer, error) {
+					destination := circle.TransferAccount{Type: circle.TransferAccountTypeBlockchain, Address: pReq.DestinationStellarAddress, AddressTag: pReq.DestinationStellarMemo, Chain: circle.StellarChainCode}
+					if tc.earlierDestination != nil {
+						destination = *tc.earlierDestination
+					}
+					return &circle.Transfer{
+						ID:          circleTransferID,
+						Status:      circle.TransferStatusPending,
+						Source:      circle.TransferAccount{ID: circleWalletID, Type: circle.TransferAccountTypeWallet},
+						Destination: destination,
+						Amount:      circle.Balance{Amount: p.Amount, Currency: "USD"},
+					}, nil
+				}).
 				Once()
 
 			err = dispatcher.DispatchPayments(ctx, dbTx, tenantID, []*data.Payment{p})
@@ -301,6 +310,12 @@ func Test_CirclePaymentTransferDispatcher_DispatchPayments_success(t *testing.T)
 			paymentFromDB, err := models.Payment.Get(ctx, p.ID, dbTx)
 			require.NoError(t, err)
 			assert.Equal(t, data.PendingPaymentStatus, paymentFromDB.Status)
+			lastMessage := paymentFromDB.StatusHistory[len(paymentFromDB.StatusHistory)-1].StatusMessage
+			if tc.earlierDestination != nil {
+				assert.Contains(t, lastMessage, "submitted earlier under the same idempotency key")
+			} else {
+				assert.NotContains(t, lastMessage, "submitted earlier")
+			}
 
 			// Transfer request is still not updated for the main connection pool
 			queryParams := data.QueryParams{Filters: map[data.FilterKey]interface{}{data.FilterKeyPaymentID: p.ID}}
