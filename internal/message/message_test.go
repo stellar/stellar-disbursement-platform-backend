@@ -141,31 +141,38 @@ func TestMessage_String(t *testing.T) {
 		name               string
 		message            Message
 		wantRepresentation string
+		wantAbsent         []string
 	}{
 		{
 			name:               "all fields present",
-			message:            Message{ToPhoneNumber: "+14152111111", ToEmail: "test@example.com", Title: "Test Title", Body: "Hello, World!"},
-			wantRepresentation: "Message{ToPhoneNumber: +14...111, ToEmail: tes...com, Message: Hel...ld!, Title: Tes...tle}",
+			message:            Message{Type: MessageTypeReceiverInvitation, ToPhoneNumber: "+14152111111", ToEmail: "test@example.com", Title: "Test Title", Body: "Hello, World!"},
+			wantRepresentation: "Message{Type: receiver_invitation, ToPhoneNumber: +14...111, ToEmail: tes...com}",
 		},
 		{
 			name:               "only phone number",
 			message:            Message{ToPhoneNumber: "+14152111111", Body: "Hello"},
-			wantRepresentation: "Message{ToPhoneNumber: +14...111, ToEmail: , Message: Hello, Title: }",
+			wantRepresentation: "Message{Type: , ToPhoneNumber: +14...111, ToEmail: }",
 		},
 		{
 			name:               "only email",
 			message:            Message{ToEmail: "test@example.com", Title: "Test", Body: "Hello"},
-			wantRepresentation: "Message{ToPhoneNumber: , ToEmail: tes...com, Message: Hello, Title: Test}",
+			wantRepresentation: "Message{Type: , ToPhoneNumber: , ToEmail: tes...com}",
 		},
 		{
 			name:               "empty message",
 			message:            Message{},
-			wantRepresentation: "Message{ToPhoneNumber: , ToEmail: , Message: , Title: }",
+			wantRepresentation: "Message{Type: , ToPhoneNumber: , ToEmail: }",
 		},
 		{
 			name:               "long fields",
 			message:            Message{ToPhoneNumber: "+14152111111", ToEmail: "very.long.email@example.com", Title: "This is a very long title", Body: "This is a very long message that should be truncated"},
-			wantRepresentation: "Message{ToPhoneNumber: +14...111, ToEmail: ver...com, Message: Thi...ted, Title: Thi...tle}",
+			wantRepresentation: "Message{Type: , ToPhoneNumber: +14...111, ToEmail: ver...com}",
+		},
+		{
+			name:               "OTP message does not print the OTP",
+			message:            Message{Type: MessageTypeReceiverOTP, ToEmail: "receiver@example.com", Title: "Your One-Time Password: 291593", Body: "291593 is your MyOrg verification code."},
+			wantRepresentation: "Message{Type: receiver_otp, ToPhoneNumber: , ToEmail: rec...com}",
+			wantAbsent:         []string{"291593", "291...", "...593"},
 		},
 	}
 
@@ -173,6 +180,9 @@ func TestMessage_String(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			gotRepresentation := tc.message.String()
 			require.Equal(t, tc.wantRepresentation, gotRepresentation)
+			for _, s := range tc.wantAbsent {
+				require.NotContains(t, gotRepresentation, s)
+			}
 		})
 	}
 }

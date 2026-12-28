@@ -99,8 +99,7 @@ func (v VerifyReceiverRegistrationHandler) validate(r *http.Request) (reqObj dat
 		}
 		if !isValid {
 			truncatedPhoneNumber := utils.TruncateString(receiverRegistrationRequest.PhoneNumber, 3)
-			truncatedOTP := utils.TruncateString(receiverRegistrationRequest.OTP, 2)
-			err = fmt.Errorf("reCAPTCHA token is invalid for request with OTP %s and Phone Number %s", truncatedOTP, truncatedPhoneNumber)
+			err = fmt.Errorf("reCAPTCHA token is invalid for request with Phone Number %s", truncatedPhoneNumber)
 			return reqObj, nil, httperror.BadRequest("reCAPTCHA token is invalid", err, nil).WithErrorCode(httperror.Code400_1)
 		}
 	}

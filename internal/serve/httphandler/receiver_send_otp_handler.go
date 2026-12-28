@@ -209,8 +209,7 @@ func (h ReceiverSendOTPHandler) handleOTPForReceiver(
 
 	// Send OTP message
 	if err = h.sendOTP(ctx, contactType, contactInfo, newOTP); err != nil {
-		err = fmt.Errorf("sending OTP message: %w", err)
-		return placeholderVerificationField, httperror.InternalError(ctx, "Failed to send OTP message, reason: "+err.Error(), err, nil).WithErrorCode(httperror.Code500_9)
+		return placeholderVerificationField, httperror.InternalError(ctx, "Failed to send OTP message", err, nil).WithErrorCode(httperror.Code500_9)
 	}
 
 	return receiverVerification.VerificationField, nil

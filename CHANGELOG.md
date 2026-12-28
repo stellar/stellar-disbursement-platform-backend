@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep message content out of OTP send errors and logs. [#1285](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1285)
+
 ## [7.2.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.2.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.1.0...7.2.0))
 
 ### Added
