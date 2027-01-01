@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Security and Dependencies
 
-- Bump soroban-sdk to 30.1.0 in contracts. [#NNNN](https://github.com/stellar/stellar-disbursement-platform-backend/pull/NNNN)
+- Bump soroban-sdk to 30.1.0 in contracts. [#1307](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1307)
 
 ## [7.2.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.2.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.1.0...7.2.0))
 
