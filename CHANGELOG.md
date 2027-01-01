@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - Keep message content out of OTP send errors and logs. [#1285](https://github.com/stellar/stellar-disbursement-platform-backend/pull/1285)
 
+### Security and Dependencies
+
+- Bump soroban-sdk to 30.1.0 in contracts. [#NNNN](https://github.com/stellar/stellar-disbursement-platform-backend/pull/NNNN)
+
 ## [7.2.0](https://github.com/stellar/stellar-disbursement-platform-backend/releases/tag/7.2.0) ([diff](https://github.com/stellar/stellar-disbursement-platform-backend/compare/7.1.0...7.2.0))
 
 ### Added
